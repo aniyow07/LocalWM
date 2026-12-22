@@ -27,7 +27,7 @@ from . import record as REC
 from . import render as R
 
 WEIGHT = {"passenger": 3, "man": 4, "lookalike": 4, "pole": 2, "door": 1.5, "bag": 2, "fan": 2}
-NOISE, PULL = 0.1, 1e-3             # noise added to latents, and the pull that keeps them from outgrowing it
+PULL = 1e-3                         # keeps the latents from outgrowing the noise added to them
 TARGET = {"all": 30, "passenger": 26, "man": 26, "pole": 26, "door": 26}
 
 
@@ -98,6 +98,14 @@ def sharpness(got, real, spots, size=48):
     return float(sum((a * b).sum() for a, b in ab) / max(1e-9, sum((b * b).sum() for _, b in ab)))
 
 
+def use_of_new(ae, pics, old=16):
+    """What the picture score loses, in dB, when the channels after the first `old` are blanked."""
+    z = ae.encode(pics)
+    full, z = db(ae.decode(z).numpy(), pics), z.clone()
+    z[:, old:] = 0
+    return full - db(ae.decode(z).numpy(), pics)
+
+
 def scores(ae, pics, kinds):
     got = ae.decode(ae.encode(pics)).numpy()
     out = {"all": db(got, pics)}
@@ -120,14 +128,15 @@ def held_out(root, split, n):
 
 
 def wider(sd, net):
-    """The weights of an autoencoder with fewer channels made to fit. The new channels start out saying and changing nothing."""
+    """The weights of an autoencoder with fewer channels made to fit. The new channels carry something from
+    the start, but the pictures do not change until the decoder learns to use them."""
     out = {}
     for k, v in net.state_dict().items():
         w = sd[k]
         if w.shape != v.shape:
             new = torch.zeros_like(v)
             if k.startswith("out"):
-                new = torch.randn_like(v) * 1e-3
+                new = torch.randn_like(v) * (w.std() if w.numel() > 99 else 0)   # as strong as the old ones: near zero, the noise would drown them
             new[tuple(slice(n) for n in w.shape)] = w
             w = new
         out[k] = w
@@ -138,7 +147,7 @@ def train(a, dev):
     torch.manual_seed(0)
     os.makedirs(a.out, exist_ok=True)
     enc, dec = M.Encoder(c=a.channels).to(dev), M.Decoder(c=a.channels).to(dev)
-    ps = [*enc.parameters(), *dec.parameters()]
+    ps = [*([] if a.decoder_only else enc.parameters()), *dec.parameters()]
     opt = torch.optim.AdamW(ps, lr=a.lr, betas=(.9, .99), weight_decay=0.0, fused=dev == "cuda")
     ee, ed, step = copy.deepcopy(enc), copy.deepcopy(dec), 0
     path = os.path.join(a.out, "ae.pt")
@@ -151,6 +160,7 @@ def train(a, dev):
         ck = torch.load(a.init, map_location=dev, weights_only=True)
         for m, k in ((enc, "ema_enc"), (dec, "ema_dec"), (ee, "ema_enc"), (ed, "ema_dec")):
             m.load_state_dict(wider(ck[k], m))
+    size = {k: ck[k] for k in ("mean", "std")} if a.decoder_only else {}        # codes keep their scale
     perc, rng = None, np.random.default_rng(step)
     if a.lpips:
         import lpips
@@ -170,7 +180,8 @@ def train(a, dev):
         with torch.no_grad(), amp():
             z = torch.cat([ee(M.to_net(torch.as_tensor(src.get()[0], device=dev))).float() for _ in range(1 + 512 // a.batch)])
         torch.save({"enc": enc.state_dict(), "dec": dec.state_dict(), "ema_enc": ee.state_dict(), "ema_dec": ed.state_dict(),
-                    "opt": opt.state_dict(), "mean": z.mean((0, 2, 3)).tolist(), "std": z.std((0, 2, 3)).tolist(), "step": step}, path + ".tmp")
+                    "opt": opt.state_dict(), "step": step,
+                    **(size if a.decoder_only else {"mean": z.mean((0, 2, 3)).tolist(), "std": z.std((0, 2, 3)).tolist()})}, path + ".tmp")
         os.replace(path + ".tmp", path)
 
     t0, acc, n0 = time.time(), torch.zeros(4, device=dev), step
@@ -182,8 +193,9 @@ def train(a, dev):
         x = M.to_net(torch.as_tensor(pics, device=dev))
         w = wt[torch.as_tensor(kinds, device=dev).long()][:, None]
         with amp():
-            z = enc(x)
-            y = dec(z + NOISE * torch.randn_like(z))
+            with torch.set_grad_enabled(not a.decoder_only):
+                z = enc(x)
+            y = dec(z + a.noise * torch.randn_like(z))
         y, z = y.float(), z.float()
         l1 = ((y - x).abs() * w).mean() / w.mean()
         lp = perc(y, x).mean() if perc else y.new_zeros(())
@@ -200,7 +212,7 @@ def train(a, dev):
         step += 1
         with torch.no_grad():
             k = 1 - min(.999, (1 + step) / (10 + step))
-            torch._foreach_lerp_([*ee.parameters(), *ed.parameters()], ps, k)
+            torch._foreach_lerp_([*([] if a.decoder_only else ee.parameters()), *ed.parameters()], ps, k)
             acc += torch.stack((l1, lp, z.std(), lh))
         if step % a.every == 0 or step == a.steps:
             m = (acc / (step - n0)).tolist()
@@ -209,6 +221,8 @@ def train(a, dev):
                 raise SystemExit(f"step {step}: the loss is not a number")
             save()
             s, _ = scores(AE(path, dev), vp, vk)
+            if a.channels > 16:
+                s["new channels"] = round(use_of_new(AE(path, dev), vp), 2)
             rec = {"step": step, "l1": round(m[0], 4), "lpips": round(m[1], 4), "size": round(m[2], 2), "heads": round(m[3], 4), "steps_s": round((step - n0) / dt, 2), "db": s}
             print(json.dumps(rec), flush=True)
             with open(os.path.join(a.out, "log.jsonl"), "a") as f:
@@ -277,6 +291,8 @@ def main():
     p.add_argument("--lpips", type=float, default=0.1, help="weight of the perceptual loss; 0 leaves it out")
     p.add_argument("--heads", type=float, default=0.0, help="extra weight on people's heads")
     p.add_argument("--channels", type=int, default=M.C, help="numbers for each of the 9 x 16 cells of a code")
+    p.add_argument("--noise", type=float, default=0.1, help="noise added to codes in training; less of it lets a code hold more detail")
+    p.add_argument("--decoder_only", action="store_true", help="leave the encoder as it is, so that packed clips and trained models stay valid")
     p.add_argument("--init", default="", help="weights to start from")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--pool", type=int, default=4000, help="pictures kept in memory to draw from (0.15 MB each)")
