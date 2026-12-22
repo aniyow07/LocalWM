@@ -1,0 +1,208 @@
+"""Walk through the coach.
+
+  python -m lastlocal.play                                          # the simulator draws: the 3D coach the footage was made in
+  python -m lastlocal.play --model runs/wm --ae runs/ae             # the network draws every picture
+
+WASD to walk, the mouse to look, F fails the lights now, F1 shows numbers, Esc gives the mouse back and then quits.
+
+Plain code moves the player, decides what changes in the dark and draws the fades. The network only draws lit pictures. After
+each failure of the lights it starts afresh from the first picture and eight reference views of the changed coach, which the
+simulator still draws; the network that is meant to draw them is not trained yet.
+"""
+import argparse
+import math
+import os
+import time
+
+import numpy as np
+
+from . import driver as D
+from . import render as R
+from . import world as W
+from .record import REF
+
+FPS, FADE, DARK = 15, 0.35, 1.3                 # seconds for the lights to go or come, and of darkness
+LIT = (8.0, 12.0)                               # seconds between two failures
+MOUSE = 0.0022                                  # radians for each mouse count
+
+
+class Coach:
+    """The game state: one coach, the player in it, and the lights. Nothing here draws."""
+
+    def __init__(self, seed, mix="ordinary"):
+        self.rng = np.random.default_rng(seed)
+        self.body = D.Body(float(self.rng.uniform(-W.END_X + .5, W.END_X - .5)))
+        self.scene = W.new_scene(self.rng, self.body.x, mix, True)
+        self.fan, self.t = 0.0, float(self.rng.uniform(0, 500))
+        self.clear_player()
+        self.lit, self.phase, self.cuts = self.rng.uniform(*LIT), 0.0, 0
+        self.changed, self.new = True, True                             # a new coach to draw
+
+    def clear_player(self):
+        """If somebody now stands where the player is, the player stands a little aside."""
+        b = self.body
+        if W.blocked(self.scene, b.x, b.z):
+            near = [(abs(dx) + abs(z - b.z), b.x + dx, z) for dx in np.arange(-3, 3.01, .1) for z in (b.z, 0.0, -.27, .27)]
+            b.x, b.z = next(((float(x), float(z)) for _, x, z in sorted(near) if not W.blocked(self.scene, x, z)), (b.x, b.z))
+
+    def fail(self):
+        self.phase = max(self.phase, self.lit)
+
+    def light(self):
+        """1 lit, 0 dark"""
+        p = self.phase - self.lit
+        up = 1 - p / FADE if p < FADE + DARK / 2 else (p - FADE - DARK) / FADE
+        return max(0.0, min(1.0, 1.0 if p < 0 else up))
+
+    def step(self, fwd, right, turn, look):
+        """One picture's worth of time. turn, look: radians. -> what really moved, as the network is told"""
+        self.changed, self.new, moved, n = self.new, False, np.zeros(4), D.TICKS // FPS
+        before = self.phase
+        for _ in range(n):
+            moved += self.body.step(self.scene, fwd, right, turn / n, look / n, frozen=self.light() == 0)
+            self.fan += self.scene.fan_speed / D.TICKS; self.t += 1 / D.TICKS; self.phase += 1 / D.TICKS
+        mid = self.lit + FADE + DARK / 2
+        if before < mid <= self.phase:                                  # the middle of the dark: now things change
+            self.scene = W.after_dark(self.rng, self.scene, self.body.x)
+            self.clear_player()
+            self.body.vx = self.body.vz = 0.0
+            self.changed, self.cuts = True, self.cuts + 1
+        if self.phase >= self.lit + 2 * FADE + DARK:
+            self.phase, self.lit = 0.0, self.rng.uniform(*LIT)
+        return moved
+
+    def pose(self):
+        b = self.body
+        return np.array((b.x, b.z, b.yaw, b.pitch, R.EYE), "f4")
+
+    def told(self, moved):
+        """The network's inputs for this picture."""
+        f = self.fan * 3
+        return np.array((*moved, math.sin(f), math.cos(f), *self.scene.doors), "f4"), R.threat_map(self.scene, *self.pose())
+
+
+class Simulator:
+    """Draws with the renderer that made the footage."""
+    name = "3D coach"
+
+    def __init__(self):
+        self.rend = R.Renderer()
+
+    def frame(self, c, moved):
+        if c.changed:
+            self.rend.scene(c.scene, c.cuts)
+        b = c.body
+        return self.rend.draw(b.x, b.z, b.yaw, b.pitch, c.fan, c.t, R.EYE)[0]
+
+
+class Network:
+    """Draws with the trained next-frame model."""
+    name = "AI"
+
+    def __init__(self, model, ae, steps=8):
+        import torch
+
+        from . import model as M
+        from .autoencoder import AE
+        from .dream import Dream
+        from .train import load
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        self.torch, self.rend = torch, R.Renderer()
+        net, ck = load(os.path.join(model, "model.pt") if os.path.isdir(model) else model, dev, torch.bfloat16 if dev == "cuda" else torch.float32)
+        self.ae = AE(os.path.join(ae, "ae.pt") if os.path.isdir(ae) else ae, dev)
+        self.dream, self.name = Dream(net, steps), f"AI, step {ck['step']}"
+        ae, dt = self.ae, net.inp.weight.dtype
+        ae.dec.to(dt)
+        decode = lambda z: M.to_pic(ae.dec((z * ae.std + ae.mean)[None].to(dt))[0])
+        if dev == "cuda":
+            self.dream.record(decode)
+        else:
+            self.dream.decoder = decode
+
+    def frame(self, c, moved):
+        sig, threat = c.told(moved)
+        if c.changed:
+            self.rend.scene(c.scene, c.cuts)
+            b = c.body
+            pics = [self.rend.draw(x, z, y, 0.0, c.fan, c.t, R.EYE)[0] for x, z, y in REF]
+            first = self.rend.draw(b.x, b.z, b.yaw, b.pitch, c.fan, c.t, R.EYE)[0]
+            lat = self.ae.encode(np.stack(pics + [first]))
+            self.dream.reset(lat[:-1], np.array([(x, z, y, 0.0, R.EYE) for x, z, y in REF], "f4"), seed=c.cuts)
+            self.dream.show(lat[-1], sig, threat, c.pose())
+            return first
+        self.dream.draw(sig, threat, c.pose(), fresh=1)
+        return self.dream.pic.cpu().numpy()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", default="", help="a trained next-frame model; without it the simulator draws")
+    p.add_argument("--ae", default="", help="the autoencoder it was trained with")
+    p.add_argument("--steps", type=int, default=8)
+    p.add_argument("--seed", type=int, default=0, help="which coach; 0 is a new one each time")
+    p.add_argument("--mix", default="ordinary", choices=list(W.MIX))
+    p.add_argument("--scale", type=int, default=5)
+    p.add_argument("--test", type=float, default=0, help="play by itself for so many seconds and print the frame times")
+    a = p.parse_args()
+    import pygame as pg
+    artist = Network(a.model, a.ae, a.steps) if a.model else Simulator()
+    coach = Coach(a.seed or int(time.time()))
+    pg.init()
+    h, w = R.RES
+    win = pg.display.set_mode((w * a.scale, h * a.scale), pg.RESIZABLE)
+    pg.display.set_caption(f"Last Local ({artist.name})")
+    font, numbers, held = pg.font.Font(None, 26), bool(a.test), not a.test
+    pg.event.set_grab(held); pg.mouse.set_visible(not held); pg.mouse.set_relative_mode(held) if hasattr(pg.mouse, "set_relative_mode") else None
+    pg.mouse.get_rel()
+    due, ms, start = time.perf_counter(), [], time.perf_counter()
+    while True:
+        for e in pg.event.get():
+            if e.type == pg.QUIT:
+                return
+            if e.type == pg.KEYDOWN and e.key == pg.K_ESCAPE:
+                if not held:
+                    return
+                held = False
+            elif e.type == pg.MOUSEBUTTONDOWN:
+                held = True
+            elif e.type == pg.KEYDOWN and e.key == pg.K_F1:
+                numbers = not numbers
+            elif e.type == pg.KEYDOWN and e.key == pg.K_f:
+                coach.fail()
+            else:
+                continue
+            pg.event.set_grab(held); pg.mouse.set_visible(not held)
+        k, (mx, my) = pg.key.get_pressed(), pg.mouse.get_rel()
+        if a.test:                                                      # walks and looks about without anybody there
+            t = time.perf_counter() - start
+            fwd, right, mx, my = 1, 0, 30 * math.sin(t * .7), 0
+            if t > a.test:
+                break
+        else:
+            fwd, right = (k[pg.K_w] or k[pg.K_UP]) - (k[pg.K_s] or k[pg.K_DOWN]), k[pg.K_d] - k[pg.K_a]
+            mx, my = (mx, my) if held else (0, 0)
+        t0 = time.perf_counter()
+        moved = coach.step(fwd, right, mx * MOUSE, -my * MOUSE)
+        pic = artist.frame(coach, moved)
+        ms.append((time.perf_counter() - t0) * 1000)
+        light = coach.light()
+        if light < 1:
+            pic = (pic * light ** 2).astype(np.uint8)
+        s = pg.image.frombuffer(np.ascontiguousarray(pic).tobytes(), (w, h), "RGB")
+        W_, H_ = win.get_size()
+        f = min(W_ / w, H_ / h)
+        size = int(w * f), int(h * f)
+        win.fill((0, 0, 0))
+        win.blit(pg.transform.smoothscale(s, size), ((W_ - size[0]) // 2, (H_ - size[1]) // 2))
+        if numbers:
+            win.blit(font.render(f"{artist.name}   {np.mean(ms[-30:]):.0f} ms a picture   cut {coach.cuts}", True, (170, 180, 190)), (10, 8))
+        pg.display.flip()
+        due += 1 / FPS
+        time.sleep(max(0.0, due - time.perf_counter()))
+        due = max(due, time.perf_counter() - 1 / FPS)
+    s = sorted(ms[5:])
+    print(f"{artist.name}: {len(ms)} pictures, {len(ms) / a.test:.1f} a second, mean {np.mean(s):.1f} ms, p95 {s[int(.95 * len(s))]:.1f}, worst {s[-1]:.1f}, {coach.cuts} cuts")
+
+
+if __name__ == "__main__":
+    main()
