@@ -153,9 +153,22 @@ class Res(nn.Module):
         return x + self.b(F.silu(self.a(F.silu(x))))
 
 
+def fold(x, c):
+    """c channels made of more, by averaging, or of fewer, by repeating: the plain shortcuts past every change of size."""
+    n = x.shape[1]
+    if n % c == 0:
+        return x.unflatten(1, (c, n // c)).mean(2)
+    if n < c:
+        return x.repeat(1, math.ceil(c / n), 1, 1)[:, :c]
+    return F.interpolate(x.flatten(2).transpose(1, 2), size=c, mode="linear").transpose(1, 2).unflatten(2, x.shape[2:])
+
+
 class Encoder(nn.Module):
-    def __init__(self, ch=(32, 64, 96, 128, 192), c=C):
+    """short: with shortcuts (after DC-AE), which let fine detail and colour through. They have no parameters."""
+
+    def __init__(self, ch=(32, 64, 96, 128, 192), c=C, short=False):
         super().__init__()
+        self.short = short
         self.inp = nn.Conv2d(3, ch[0], 3, padding=1)
         self.lv = nn.ModuleList(Res(c) for c in ch)
         self.down = nn.ModuleList(nn.Conv2d(4 * a, b, 1) for a, b in zip(ch, ch[1:]))
@@ -166,24 +179,26 @@ class Encoder(nn.Module):
         for i, lv in enumerate(self.lv):
             x = lv(x)
             if i < len(self.down):
-                x = self.down[i](F.pixel_unshuffle(x, 2))
-        return self.out(F.silu(x))
+                u = F.pixel_unshuffle(x, 2)
+                x = self.down[i](u) + (fold(u, self.down[i].out_channels) if self.short else 0)
+        return self.out(F.silu(x)) + (fold(x, self.out.out_channels) if self.short else 0)
 
 
 class Decoder(nn.Module):
-    def __init__(self, ch=(192, 128, 96, 64, 32), blocks=2, c=C):
+    def __init__(self, ch=(192, 128, 96, 64, 32), blocks=2, c=C, short=False):
         super().__init__()
+        self.short = short
         self.inp = nn.Conv2d(c, ch[0], 3, padding=1)
         self.lv = nn.ModuleList(nn.Sequential(*[Res(c) for _ in range(blocks)]) for c in ch)
         self.up = nn.ModuleList(nn.Conv2d(a, 4 * b, 1) for a, b in zip(ch, ch[1:]))
         self.out = nn.Conv2d(ch[-1], 3, 3, padding=1)
 
     def forward(self, z):
-        x = self.inp(z)
+        x = self.inp(z) + (fold(z, self.inp.out_channels) if self.short else 0)
         for i, lv in enumerate(self.lv):
             x = lv(x)
             if i < len(self.up):
-                x = F.pixel_shuffle(self.up[i](F.silu(x)), 2)
+                x = F.pixel_shuffle(self.up[i](F.silu(x)) + (fold(x, self.up[i].out_channels) if self.short else 0), 2)
         return self.out(F.silu(x))
 
 

@@ -37,8 +37,8 @@ class AE:
     def __init__(self, path, dev):
         ck = torch.load(path, map_location=dev, weights_only=True)
         self.dev, self.dt = dev, torch.bfloat16 if dev == "cuda" else torch.float32
-        c = len(ck["mean"])
-        self.enc, self.dec = M.Encoder(c=c).to(dev).eval(), M.Decoder(c=c).to(dev).eval()
+        kw = dict(c=len(ck["mean"]), short=ck.get("short", False))
+        self.enc, self.dec = M.Encoder(**kw).to(dev).eval(), M.Decoder(**kw).to(dev).eval()
         self.enc.load_state_dict(ck["ema_enc"]); self.dec.load_state_dict(ck["ema_dec"])
         self.mean, self.std = (torch.tensor(ck[k], device=dev).view(-1, 1, 1) for k in ("mean", "std"))
         self.step = ck["step"]
@@ -127,6 +127,13 @@ def held_out(root, split, n):
     return pics[i], kinds[i]
 
 
+def edges(x):
+    """Fine detail: each pixel against its four neighbours, for each colour by itself."""
+    return 4 * x - sum(F.pad(x, p, mode="replicate")[:, :, a, b] for p, a, b in (
+        ((1, 0, 0, 0), slice(None), slice(None, -1)), ((0, 1, 0, 0), slice(None), slice(1, None)),
+        ((0, 0, 1, 0), slice(None, -1), slice(None)), ((0, 0, 0, 1), slice(1, None), slice(None))))
+
+
 def wider(sd, net):
     """The weights of an autoencoder with fewer channels made to fit. The new channels carry something from
     the start, but the pictures do not change until the decoder learns to use them."""
@@ -146,7 +153,7 @@ def wider(sd, net):
 def train(a, dev):
     torch.manual_seed(0)
     os.makedirs(a.out, exist_ok=True)
-    enc, dec = M.Encoder(c=a.channels).to(dev), M.Decoder(c=a.channels).to(dev)
+    enc, dec = M.Encoder(c=a.channels, short=a.short).to(dev), M.Decoder(c=a.channels, short=a.short).to(dev)
     ps = [*([] if a.decoder_only else enc.parameters()), *dec.parameters()]
     opt = torch.optim.AdamW(ps, lr=a.lr, betas=(.9, .99), weight_decay=0.0, fused=dev == "cuda")
     ee, ed, step = copy.deepcopy(enc), copy.deepcopy(dec), 0
@@ -180,7 +187,7 @@ def train(a, dev):
         with torch.no_grad(), amp():
             z = torch.cat([ee(M.to_net(torch.as_tensor(src.get()[0], device=dev))).float() for _ in range(1 + 512 // a.batch)])
         torch.save({"enc": enc.state_dict(), "dec": dec.state_dict(), "ema_enc": ee.state_dict(), "ema_dec": ed.state_dict(),
-                    "opt": opt.state_dict(), "step": step,
+                    "opt": opt.state_dict(), "step": step, "short": a.short,
                     **(size if a.decoder_only else {"mean": z.mean((0, 2, 3)).tolist(), "std": z.std((0, 2, 3)).tolist()})}, path + ".tmp")
         os.replace(path + ".tmp", path)
 
@@ -205,7 +212,8 @@ def train(a, dev):
             cut = lambda t: F.interpolate(torch.stack([t[i, :, u:u + 48, v:v + 48] for i, u, v in spots]), scale_factor=4, mode="bilinear")
             cy, cx = cut(y), cut(x)
             lh = (cy - cx).abs().mean() + (perc(cy, cx).mean() if perc else 0)
-        loss = a.heads * lh + l1 + 4 * ((y - x) ** 2 * w).mean() / w.mean() + a.lpips * lp + PULL * (z ** 2).mean()
+        le = ((edges(y) - edges(x)).abs() * w).mean() / w.mean() if a.edges else 0
+        loss = a.edges * le + a.heads * lh + l1 + 4 * ((y - x) ** 2 * w).mean() / w.mean() + a.lpips * lp + PULL * (z ** 2).mean()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(ps, 1.0)
         opt.step(); opt.zero_grad(set_to_none=True)
@@ -291,6 +299,8 @@ def main():
     p.add_argument("--lpips", type=float, default=0.1, help="weight of the perceptual loss; 0 leaves it out")
     p.add_argument("--heads", type=float, default=0.0, help="extra weight on people's heads")
     p.add_argument("--channels", type=int, default=M.C, help="numbers for each of the 9 x 16 cells of a code")
+    p.add_argument("--short", action="store_true", help="shortcuts past every change of size: keeps more detail and colour")
+    p.add_argument("--edges", type=float, default=0.0, help="weight of fine detail")
     p.add_argument("--noise", type=float, default=0.1, help="noise added to codes in training; less of it lets a code hold more detail")
     p.add_argument("--decoder_only", action="store_true", help="leave the encoder as it is, so that packed clips and trained models stay valid")
     p.add_argument("--init", default="", help="weights to start from")

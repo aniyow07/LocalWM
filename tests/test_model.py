@@ -115,3 +115,15 @@ def test_a_wider_autoencoder_starts_as_the_narrow_one():
     n = M.NextFrame(64, 2, 2, c=32)
     d = Dream(n, 1); d.reset(torch.randn(8, 32, 9, 16), np.zeros((8, 5), "f4"))
     assert d.draw(np.zeros(8, "f4"), np.zeros((3, 9, 16), "f4"), np.zeros(5)).shape == (32, 9, 16)
+
+
+def test_shortcuts_carry_a_picture_through_an_untrained_autoencoder():
+    from lastlocal import autoencoder as AE
+    x = torch.randn(1, 3, 144, 256)
+    e, d = M.Encoder(c=32, short=True), M.Decoder(c=32, short=True)
+    assert e(x).shape == (1, 32, 9, 16) and d(e(x)).shape == x.shape
+    assert [k for k in e.state_dict()] == [k for k in M.Encoder(c=32).state_dict()]
+    assert AE.edges(torch.ones(1, 3, 8, 8)).abs().max() < 1e-6
+    p = torch.zeros(1, 1, 8, 8); p[0, 0, 4, 4] = 1
+    g = AE.edges(p)[0, 0]
+    assert g[4, 4] == 4 and g[3, 4] == g[4, 3] == g[5, 4] == g[4, 5] == -1 and g[3, 3] == 0
