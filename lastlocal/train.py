@@ -1,0 +1,258 @@
+"""Trains the next-frame model on packed latents, and lets it dream.
+
+  python -m lastlocal.train --data runs/ae --out runs/one --only 00000-0 --first 60 --length 64 --steps 3000 --mb 3     # one clip
+  python -m lastlocal.train --data runs/ae --out runs/wm --steps 30000 --mb 12 --compile                               # the long run
+  python -m lastlocal.train --data runs/ae --out runs/wm --dream 12 --split val                                        # only dream
+
+How it learns (after noclip): the frames of a window enter twice, as lightly noised context and as targets mixed with noise.
+Target i sees context 0..i-1, itself and the recalled frames, and learns the direction from noise to the frame. In half of the
+batches most context frames are the model's own estimates, so that it learns to continue from its own mistakes.
+Started again, it continues. RUN/log.jsonl holds the losses, RUN/model.pt the model.
+"""
+import argparse
+import copy
+import json
+import math
+import os
+import subprocess
+import time
+
+import numpy as np
+import torch
+
+from . import autoencoder as AE
+from . import clips as CL
+from . import model as M
+from . import record as REC
+from .dream import Dream
+
+TAU, TAU_P = 0.3, 0.8               # noise on context: up to TAU, on this share of the frames
+HAT_P, HAT_FRAMES, HAT_LO = 0.5, 0.75, 0.3
+F = M.PAST + 1
+
+
+def layout(dev):
+    """Frames of the long pass: recalled, context, targets. -> stream ids, positions, who may see whom (without empty slots)"""
+    R, i = M.RECALL, torch.arange(F, device=dev)
+    stream = torch.cat((torch.full((R,), 2, device=dev), torch.zeros(F, dtype=torch.long, device=dev), torch.ones(F, dtype=torch.long, device=dev)))
+    pos = torch.cat((torch.full((R,), M.MEM_POS, device=dev), i, i))
+    see = torch.zeros(R + 2 * F, R + 2 * F, dtype=torch.bool, device=dev)
+    see[:R, :R] = torch.eye(R, dtype=torch.bool, device=dev)
+    c, t = slice(R, R + F), slice(R + F, R + 2 * F)
+    see[c, c] = i[:, None] >= i[None]
+    see[t, c] = i[:, None] > i[None]
+    see[t, t] = i[:, None] == i[None]
+    return stream, pos, see
+
+
+def levels(shape, dev, g):
+    r = lambda: torch.rand(shape, device=dev, generator=g)
+    t = torch.where(r() < .9, torch.sigmoid(torch.randn(shape, device=dev, generator=g)), r())
+    return t.clamp(1e-4, 1), TAU * r() ** 1.5 * (r() < TAU_P)
+
+
+class Trainer:
+    def __init__(self, net, dev, compiled=False):
+        self.net, self.dev = net, dev
+        self.fwd = torch.compile(net.train_pass) if compiled else net.train_pass
+        self.stream, self.pos, self.see = layout(dev)
+
+    def run(self, b, t, tau, g, ctx=None):
+        """One pass over a batch from clips.Latents. -> velocity and noisy targets, noise"""
+        lat, sig, threat, mem, ok, _ = b
+        R = M.RECALL
+        rnd = lambda x: torch.randn(x.shape, device=self.dev, generator=g)
+        ex = lambda x: x[:, :, None, None, None]
+        eps, mt = rnd(lat), TAU * torch.rand(mem.shape[:2], device=self.dev, generator=g) ** 1.5
+        noisy = (1 - ex(t)) * lat + ex(t) * eps
+        z = torch.cat(((1 - ex(mt)) * mem + ex(mt) * rnd(mem), (1 - ex(tau)) * (lat if ctx is None else ctx) + ex(tau) * rnd(lat), noisy), 1)
+        zs, zt = sig.new_zeros(len(sig), R, sig.shape[2]), threat.new_zeros(len(sig), R, *threat.shape[2:])
+        see = self.see.repeat(len(lat), 1, 1)
+        see[:, R:, :R] = ok[:, None]
+        with torch.autocast(self.dev, torch.bfloat16, enabled=self.dev == "cuda"):
+            v = self.fwd(z, torch.cat((mt, tau, t), 1), torch.cat((zs, sig, sig), 1), torch.cat((zt, threat, threat), 1), self.stream, self.pos, see)
+        return v[:, R + F:].float(), noisy, eps
+
+    def loss(self, b, g, hat=False):
+        lat, first = b[0], b[5]
+        t, tau = levels(lat.shape[:2], self.dev, g)
+        ctx = None
+        if hat:
+            t0 = HAT_LO + (1 - HAT_LO) * torch.rand(t.shape, device=self.dev, generator=g)
+            with torch.no_grad():
+                v, noisy, _ = self.run(b, t0, tau, g)
+                own = torch.rand(t.shape, device=self.dev, generator=g) < HAT_FRAMES
+                ctx = torch.where(own[:, :, None, None, None], noisy - t0[:, :, None, None, None] * v, lat)
+        v, _, eps = self.run(b, t, tau, g, ctx)
+        w = 1 + b[2][:, :, :1]                                          # cells he covers count up to twice
+        w = w * (1 + (first[:, None] & (torch.arange(F, device=self.dev) < 8)))[:, :, None, None, None]     # and so do frames after a reset
+        return ((v - (eps - lat)) ** 2 * w).sum() / (w.sum() * lat.shape[2])
+
+
+def load(path, dev, dt=None):
+    ck = torch.load(path, map_location=dev, weights_only=True)
+    net = M.NextFrame(**ck["size"])
+    net.load_state_dict(ck["ema"])
+    return net.to(dev, dt).eval(), ck
+
+
+def dream(net, ae, lat, c, start, n, steps=8, recall=M.RECALL, given=8):
+    """Shows `given` recorded frames of clip c, then lets the model draw n more from the movements alone.
+    -> its pictures, the recorded ones as the autoencoder gives them back"""
+    d = Dream(net, steps, recall=recall)
+    d.reset(lat.vlat[c, :CL.REFS], lat.vpose[c, :CL.REFS], seed=c)
+    z = []
+    for i in range(start, start + given + n):
+        a = lat.sig[c, i], lat.threat[c, i], lat.pose[c, i]
+        if i < start + given:
+            d.show(lat.lat[c, i].astype("f4"), *a)
+        else:
+            z.append(d.draw(*a).cpu())
+    return ae.decode(torch.stack(z)).numpy(), ae.decode(torch.from_numpy(lat.lat[c, start + given:start + given + n].astype("f4"))).numpy()
+
+
+def video(path, rows, fps=15, scale=3):
+    """rows: [T, H, W, 3] pictures side by side."""
+    x = np.concatenate(rows, 2)
+    p = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{x.shape[2]}x{x.shape[1]}", "-r", str(fps), "-i", "-",
+                          "-vf", f"scale=iw*{scale}:ih*{scale}:flags=neighbor", "-pix_fmt", "yuv420p", "-crf", "18", path], stdin=subprocess.PIPE)
+    p.communicate(x.tobytes())
+    if p.returncode:
+        raise RuntimeError("ffmpeg failed")
+
+
+def response(net, lat, dev, batches=8):
+    """How much the drawn picture depends on each thing the model is told: the change when that thing is replaced by another
+    window's, as a share of the picture's size. Near 0 means the model ignores it."""
+    tr, out = Trainer(net.float(), dev), {}
+    parts = {"forward, sideways": (1, slice(0, 2)), "turn": (1, slice(2, 3)), "tilt": (1, slice(3, 4)), "fan": (1, slice(4, 6)), "doors": (1, slice(6, 8)), "him": (2, slice(None))}
+    for i in range(batches):
+        b = [torch.from_numpy(np.asarray(x)).to(dev) for x in lat.batch(4, np.random.default_rng([3, i]), no_memory=0)]
+        t = torch.full(b[0].shape[:2], .8, device=dev)
+        x0 = lambda b: (lambda v, noisy, _: noisy - .8 * v)(*tr.run(b, t, t * 0, torch.Generator(device=dev).manual_seed(i)))
+        with torch.no_grad():
+            base = x0(b)
+            for k, (j, s) in parts.items():
+                c = list(b); c[j] = b[j].clone(); c[j][:, :, s] = b[j].roll(1, 0)[:, :, s]
+                out.setdefault(k, []).append(((x0(c) - base)[:, 8:].std() / base[:, 8:].std()).item())
+    return {k: round(float(np.mean(v)), 3) for k, v in out.items()}
+
+
+def dreams(a, net, ae, lat, dev):
+    """Several dreams with their scores: dB against the recording, for each second."""
+    rng, out, vids = np.random.default_rng(5), [], []
+    given = 8
+    n = min(int(a.seconds * 15), lat.T - given)
+    for i in range(a.dream):
+        c = i * lat.n // a.dream
+        s = int(rng.integers(lat.T - given - n + 1))
+        got, real = dream(net, ae, lat, c, s, n, a.denoise, a.recall, given)
+        out.append([AE.db(got[j:j + 15], real[j:j + 15]) for j in range(0, n, 15)])
+        still = np.repeat(real[:1], len(real), 0)
+        vids.append((got, real))
+        print(json.dumps({"clip": str(lat.name[c]), "from": s, "dB, all": round(AE.db(got, real), 2), "dB, each second": [round(x, 1) for x in out[-1]],
+                          "a still picture": round(AE.db(still, real), 2)}), flush=True)
+    tag = f"{a.split}-{a.denoise}-{a.recall}"
+    video(os.path.join(a.out, f"dream-{tag}.mp4"), [np.concatenate([v[k] for v in vids]) for k in (0, 1)])      # left: the model. right: the recording
+    print(json.dumps({"dreams": len(out), "seconds": n / 15, "mean dB, each second": [round(float(x), 2) for x in np.mean(out, 0)]}))
+
+
+def train(a, dev):
+    torch.manual_seed(0)
+    os.makedirs(a.out, exist_ok=True)
+    lat = CL.Latents(os.path.join(a.data, "train.npz"), a.skip, F, a.only, a.first, a.length)
+    val = lat if a.only else CL.Latents(os.path.join(a.data, "val.npz"), a.skip)
+    net = M.NextFrame(a.d, a.depth, a.heads, lat.lat.shape[2]).to(dev)
+    ema, step = copy.deepcopy(net).requires_grad_(False).eval(), 0
+    ps, es = list(net.parameters()), list(ema.parameters())
+    opt = torch.optim.AdamW(ps, lr=a.lr, betas=(.9, .99), weight_decay=0.0, fused=dev == "cuda")
+    path, log = os.path.join(a.out, "model.pt"), open(os.path.join(a.out, "log.jsonl"), "a")
+    if os.path.exists(path):
+        ck = torch.load(path, map_location=dev, weights_only=True)
+        net.load_state_dict(ck["net"]); ema.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"])
+        step = ck["step"]
+    tr, ev = Trainer(net, dev, a.compile), Trainer(ema, dev)
+    g = torch.Generator(device=dev).manual_seed(1000 + step)
+    feed, coin = CL.Feeder(lat, a.mb, 1 + step), np.random.default_rng(7 + step)
+    put = lambda b: tuple(torch.from_numpy(np.asarray(x)).to(dev, non_blocking=True) for x in b)
+    vb = [val.batch(2, np.random.default_rng([99, i])) for i in range(a.val_batches)]
+    print(f"{M.params(net) / 1e6:.1f}M parameters, {lat.n} clips of {lat.T} frames, from step {step}", flush=True)
+
+    def save():
+        torch.save({"size": dict(d=a.d, depth=a.depth, heads=a.heads, c=net.c), "net": net.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
+                    "step": step}, path + ".tmp")
+        REC.finish(path + ".tmp", path)
+
+    t0 = saved = time.time()
+    acc, n0 = torch.zeros((), device=dev), step
+    while step < a.steps:
+        lr = a.lr * min(1, (step + 1) / a.warmup) * (.1 + .9 * .5 * (1 + math.cos(math.pi * step / a.steps)))
+        for q in opt.param_groups:
+            q["lr"] = lr
+        hat = coin.random() < HAT_P * min(1, max(0, step / a.steps - .1) / .05)       # not in the first tenth
+        loss = tr.loss(put(feed.get()), g, hat)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(ps, 1.0)
+        opt.step(); opt.zero_grad(set_to_none=True)
+        step += 1
+        acc += loss.detach()
+        with torch.no_grad():
+            torch._foreach_lerp_(es, ps, 1 - min(a.ema, (1 + step) / (10 + step)))
+        if step % a.log_every == 0 or step == a.steps:
+            m, dt = acc.item() / (step - n0), time.time() - t0
+            if not math.isfinite(m):
+                raise SystemExit(f"step {step}: the loss is not a number")
+            rec = {"step": step, "loss": round(m, 4), "frames_s": round((step - n0) * a.mb * F / dt, 1)}
+            if dev == "cuda":
+                rec["gb"] = round(torch.cuda.max_memory_reserved() / 2**30, 2)
+            if step % a.eval_every == 0 or step == a.steps:
+                gv = torch.Generator(device=dev).manual_seed(4)
+                with torch.no_grad():
+                    rec["val"] = round(float(np.mean([ev.loss(put(b), gv).item() for b in vb])), 4)
+            print(json.dumps(rec), flush=True)
+            log.write(json.dumps(rec) + "\n"); log.flush()
+            if time.time() - saved > a.save_s or step == a.steps:
+                save(); saved = time.time()
+            acc.zero_(); t0, n0 = time.time(), step
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data", required=True, help="the folder with ae.pt and the packed latents")
+    p.add_argument("--out", required=True)
+    p.add_argument("--steps", type=int, default=30000)
+    p.add_argument("--mb", type=int, default=12, help="windows a step")
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--warmup", type=int, default=500)
+    p.add_argument("--ema", type=float, default=0.999)
+    p.add_argument("--d", type=int, default=384)
+    p.add_argument("--depth", type=int, default=8)
+    p.add_argument("--heads", type=int, default=6)
+    p.add_argument("--skip", default="full,facing,uniform", help="kinds of coach the three-minute game does not need")
+    p.add_argument("--only", default="", help="learn a single clip")
+    p.add_argument("--first", type=int, default=0)
+    p.add_argument("--length", type=int, default=0)
+    p.add_argument("--log_every", type=int, default=50)
+    p.add_argument("--eval_every", type=int, default=1000)
+    p.add_argument("--val_batches", type=int, default=16)
+    p.add_argument("--save_s", type=float, default=600)
+    p.add_argument("--compile", action="store_true")
+    p.add_argument("--dream", type=int, default=0, help="do not train; let the model dream this many times")
+    p.add_argument("--split", default="val")
+    p.add_argument("--seconds", type=float, default=10)
+    p.add_argument("--denoise", type=int, default=8, help="passes a frame")
+    p.add_argument("--recall", type=int, default=M.RECALL, help="recalled frames while dreaming, 0 to 8")
+    a = p.parse_args()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if not a.dream:
+        return train(a, dev)
+    net, ck = load(os.path.join(a.out, "model.pt"), dev, torch.bfloat16 if dev == "cuda" else torch.float32)
+    print(f"model at step {ck['step']}")
+    lat = CL.Latents(os.path.join(a.data, f"{a.split}.npz"), "" if a.only else a.skip, F, a.only, a.first, a.length)
+    if not a.only:
+        print(json.dumps({"response": response(copy.deepcopy(net), lat, dev)}), flush=True)
+    dreams(a, net, AE.AE(os.path.join(a.data, "ae.pt"), dev), lat, dev)
+
+
+if __name__ == "__main__":
+    main()
