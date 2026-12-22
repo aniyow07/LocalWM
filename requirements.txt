@@ -1,0 +1,6 @@
+# PyTorch comes from its own index: pip install torch --index-url https://download.pytorch.org/whl/cu128
+numpy
+pillow
+moderngl
+pytest
+pygame-ce

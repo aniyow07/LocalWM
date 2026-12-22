@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+review/
+*.log
+bench*.json
+incoming/
+data_*/
+review_*/
+runs/

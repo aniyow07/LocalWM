@@ -1,0 +1,8 @@
+Last Local
+lastlocal/model.py follows the design of noclip (https://github.com/Yelar/noclip), Apache License 2.0, and adapts parts
+of its wm/model.py and wm/fast.py. lastlocal/train.py, dream.py and clips.py follow its wm/task.py, wm/data.py and
+wm/memory.py. Changed: smaller sizes, a threat map and movement signals as input, a fixed-size attention cache, reference
+views, and a different autoencoder.
+
+People: bodies from MakeHuman (https://github.com/makehumancommunity/makehuman), released under CC0 1.0. Shaped, posed and dressed by tools/make_people.py.
+The man: tools/make_man.py, from the same CC0 bodies. First version written with Codex (GPT-6 Astra).
