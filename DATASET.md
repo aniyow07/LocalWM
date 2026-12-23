@@ -3,10 +3,10 @@
 Made only by the simulator in `lastlocal/`. No photographs or footage of real places or people.
 
 ```
-python -m lastlocal.record --split train --rides 334 --jobs 4     # 1,002 clips, 300,600 pictures at 15 a second
-python -m lastlocal.record --split val   --rides 20  --jobs 4
-python -m lastlocal.record --split test  --rides 20  --jobs 4
-python -m lastlocal.review
+python -m lastlocal.record --out data_v2 --split train --rides 334 --jobs 4     # 1,002 clips, 300,600 pictures at 15 a second
+python -m lastlocal.record --out data_v2 --split val   --rides 20  --jobs 4
+python -m lastlocal.record --out data_v2 --split test  --rides 20  --jobs 4
+python -m lastlocal.review --data data_v2
 ```
 
 A ride is three 20-second clips. Within a clip the lights are on and nothing lasting changes. Between clips the lights

@@ -1,8 +1,17 @@
 Last Local
-lastlocal/model.py follows the design of noclip (https://github.com/Yelar/noclip), Apache License 2.0, and adapts parts
-of its wm/model.py and wm/fast.py. lastlocal/train.py, dream.py and clips.py follow its wm/task.py, wm/data.py and
-wm/memory.py. Changed: smaller sizes, a threat map and movement signals as input, a fixed-size attention cache, reference
-views, and a different autoencoder.
 
-People: bodies from MakeHuman (https://github.com/makehumancommunity/makehuman), released under CC0 1.0. Shaped, posed and dressed by tools/make_people.py.
-The man: tools/make_man.py, from the same CC0 bodies. First version written with Codex (GPT-6 Astra).
+This project contains code adapted from noclip (https://github.com/Yelar/noclip), Apache License 2.0
+(licenses/noclip-LICENSE.txt). Its notice begins:
+
+  noclip: a playable neural world model of the Backrooms
+  Copyright 2026 the noclip authors
+
+lastlocal/model.py follows its design and adapts parts of its wm/model.py and wm/fast.py. lastlocal/train.py, dream.py and
+clips.py follow its wm/task.py, wm/data.py and wm/memory.py. Changed: smaller sizes, maps of the game state and movement
+signals as input, a fixed-size attention cache, reference views, and a different autoencoder, trained from scratch. None of
+noclip's trained weights are used. The autoencoder's shortcuts follow an idea from DC-AE (arXiv:2410.10733); no code of it
+is used.
+
+People: bodies from MakeHuman (https://github.com/makehumancommunity/makehuman), released under CC0 1.0. Shaped, posed and
+dressed by tools/make_people.py. The man: tools/make_man.py, from the same CC0 bodies. First version written with Codex
+(GPT-6 Astra).
