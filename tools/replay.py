@@ -32,7 +32,7 @@ class Replay(P.Coach):
 
     def __init__(self, scene, state, seed):
         self.scene, self.state, self.cuts, self.changed = scene, state, seed, False
-        self.body = P.D.Body(0.0)
+        self.body, self.eye = P.D.Body(0.0), P.R.EYE
 
     def at(self, i):
         self.body.x, self.body.z, self.body.yaw, self.body.pitch, self.fan, self.t = map(float, self.state[i])

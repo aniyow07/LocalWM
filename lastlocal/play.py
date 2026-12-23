@@ -198,6 +198,21 @@ class Network:
         return self.dream.pic.cpu().numpy()
 
 
+def show(pg, win, pic, coach, words):
+    """The picture as the player sees it: as bright as the lamps are, as big as the window, with the words over it."""
+    light = coach.light() ** 2 * coach.glow()
+    if light < 1:
+        pic = (pic * light).astype(np.uint8)
+    h, w = pic.shape[:2]
+    s = pg.image.frombuffer(np.ascontiguousarray(pic).tobytes(), (w, h), "RGB")
+    W_, H_ = win.get_size()
+    f = min(W_ / w, H_ / h)
+    size = int(w * f), int(h * f)
+    win.fill((0, 0, 0))
+    win.blit(pg.transform.smoothscale(s, size), ((W_ - size[0]) // 2, (H_ - size[1]) // 2))
+    words.draw(win, coach)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="", help="a trained next-frame model; without it the simulator draws")
@@ -279,16 +294,7 @@ def main():
         ms.append((time.perf_counter() - t0) * 1000)
         if speaker:
             speaker.picture(coach, moved, 1 / FPS)
-        light = coach.light() ** 2 * coach.glow()
-        if light < 1:
-            pic = (pic * light).astype(np.uint8)
-        s = pg.image.frombuffer(np.ascontiguousarray(pic).tobytes(), (w, h), "RGB")
-        W_, H_ = win.get_size()
-        f = min(W_ / w, H_ / h)
-        size = int(w * f), int(h * f)
-        win.fill((0, 0, 0))
-        win.blit(pg.transform.smoothscale(s, size), ((W_ - size[0]) // 2, (H_ - size[1]) // 2))
-        words.draw(win, coach)
+        show(pg, win, pic, coach, words)
         if numbers:
             win.blit(font.render(f"{artist.name}   {np.mean(ms[-30:]):.0f} ms a picture   cut {coach.cuts}", True, (170, 180, 190)), (10, 8))
         pg.display.flip()

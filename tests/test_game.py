@@ -200,3 +200,11 @@ def test_a_blink_keeps_the_reference_views():
         if c.changed:
             count.setdefault(c.kind if c.cuts else "start", []).append(n.rend.drawn - before)
     assert count["start"] == [9] and count["blink"] == [1, 1] and set(count["cut"]) <= {1, 9}, count        # a cut may leave everything as it was
+
+
+def test_the_films_end_as_they_should():
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
+    import film
+    assert film.ride(2, "win").over == "won" and film.ride(2, "lose").over == "lost"
