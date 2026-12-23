@@ -1,0 +1,16 @@
+# Settings for the tools only: the game is not installed as a package. See README.md for how to run it.
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = [
+    "B905",  # zip without strict: the lengths belong together here
+    "E741",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tools"]

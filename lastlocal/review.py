@@ -3,166 +3,268 @@
   python -m lastlocal.review --data data --out review
 
 review/report.txt      what was recorded, against what was planned, and any problem found
-review/ride-*.mp4      whole rides with a caption: what the player does, where he is, what changed in the dark
+review/ride-*.mp4      whole rides with a caption: what the player does, where the man is, what
+                       changed in the dark
 review/sheet-*.png     many coaches at a glance
 """
+
 import argparse
 import collections
-import json
 import math
 import os
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from . import record as REC
-from . import render as R
-from . import world as W
+from . import clips, files, record, render, world
 
-DOING = {"walk": "walking", "away": "looks at someone, away, and back", "look": "looking at a passenger", "window": "looking out of a window",
-         "idle": "standing still", "spin": "turning round", "push": "pushing against something", "side": "stepping sideways",
-         "stare": "watching him", "back": "backing away from him", "pass": "walking past him"}
-
-
-def load(d):
-    with np.load(os.path.join(d, "clip.npz")) as z:
-        c = {k: z[k] for k in z.files}
-    with open(os.path.join(d, "scene.json")) as f:
-        c["scene"] = json.load(f)
-    return c
-
-
-def clips(root, split):
-    return REC.folders(root, split) if os.path.isdir(os.path.join(root, split)) else []
+DOING = {  # what the scripted player does, by the names in driver.py
+    "walk": "walking",
+    "away": "looks at someone, away, and back",
+    "look": "looking at a passenger",
+    "window": "looking out of a window",
+    "idle": "standing still",
+    "spin": "turning round",
+    "push": "pushing against something",
+    "side": "stepping sideways",
+    "stare": "watching him",
+    "back": "backing away from him",
+    "pass": "walking past him",
+}
+SCALE, CAPTION = 3, 44  # of the pictures in a ride video, and the height of the caption in pixels
 
 
-def changes(a, b):
+def load(folder):
+    """-> the arrays of a clip, and its scene"""
+    with np.load(os.path.join(folder, "clip.npz")) as file:
+        return {name: file[name] for name in file.files}, clips.read_scene(folder)
+
+
+def read_pictures(folder):
+    return files.read_video(os.path.join(folder, "frames.mkv"))
+
+
+def folders(root, split):
+    """The clips of a split, none if it was not recorded."""
+    return record.folders(root, split) if os.path.isdir(os.path.join(root, split)) else []
+
+
+# ---- the videos and sheets
+
+
+def count_passengers(scene):
+    return sum(person.kind == "passenger" for person in scene.people)
+
+
+def changes(before, after):
     """What a cut changed, in words."""
-    out, man = [], lambda s: next((p for p in s["people"] if p["kind"] == "man"), None)
-    m, n = man(a), man(b)
-    if m and n and (m["x"], m["z"], m["seat"]) != (n["x"], n["z"], n["seat"]):
-        out.append(f"he moved to bay {W.bay_of(n['x']) + 1}")
-    k = sum(p["kind"] == "passenger" for p in a["people"]) - sum(p["kind"] == "passenger" for p in b["people"])
-    if k:
-        out.append(f"{k} passenger{'s' * (k > 1)} gone")
-    if a["doors"] != b["doors"]:
-        out.append("a door changed")
-    return ", ".join(out) or "nothing"
+    words, man, moved = [], before.man(), after.man()
+    if man and moved and (man.x, man.z, man.seat) != (moved.x, moved.z, moved.seat):
+        words.append(f"he moved to bay {world.bay_of(moved.x) + 1}")
+    gone = count_passengers(before) - count_passengers(after)
+    if gone:
+        words.append(f"{gone} passenger{'s' * (gone > 1)} gone")
+    if before.doors != after.doors:
+        words.append("a door changed")
+    return ", ".join(words) or "nothing"
 
 
-def ride_video(dirs, path, scale=3):
-    h, w = R.RES
-    p, prev = None, None
-    for d in dirs:
-        c, v = load(d), REC.read_video(os.path.join(d, "frames.mkv"))
-        fps = int(c["fps"])
-        if p is None:
-            p = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w * scale}x{h * scale + 44}", "-r", str(fps),
-                                  "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart", path], stdin=subprocess.PIPE)
-        men = [q for q in c["scene"]["people"] if q["kind"] == "man"]
-        changed = changes(prev, c["scene"]) if prev else None
-        for i, f in enumerate(v):
-            im = Image.new("RGB", (w * scale, h * scale + 44), (0, 0, 0))
-            im.paste(Image.fromarray(f).resize((w * scale, h * scale), Image.BICUBIC), (0, 0))
-            dr = ImageDraw.Draw(im)
-            x, z = c["pose"][i, :2]
-            who = f"he is {math.hypot(men[0]['x'] - x, men[0]['z'] - z):.1f} m away, {'in' if c['threat'][i, 0].sum() > 0 else 'out of'} view" if men else "he is not in this coach"
-            dr.text((10, h * scale + 5), f"{os.path.basename(d)}   {DOING.get(str(c['doing'][c['tick'][i]]), '')}   |   {who}", fill=(230, 230, 230))
-            dr.text((10, h * scale + 23), f"coach: {c['scene']['mix']}" + (f"   |   changed in the dark: {changed}" if changed else ""), fill=(150, 170, 200))
-            p.stdin.write(im.tobytes())
-        for _ in range(int(fps * .8)):                                    # the cut, as the game's code would show it
-            p.stdin.write(bytes(w * scale * (h * scale + 44) * 3))
-        prev = c["scene"]
-    p.stdin.close()
-    if p.wait():
-        raise RuntimeError(path)
+def with_caption(picture, above, below):
+    height, width = picture.shape[0] * SCALE, picture.shape[1] * SCALE
+    image = Image.new("RGB", (width, height + CAPTION), (0, 0, 0))
+    image.paste(Image.fromarray(picture).resize((width, height), Image.BICUBIC), (0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.text((10, height + 5), above, fill=(230, 230, 230))
+    draw.text((10, height + 23), below, fill=(150, 170, 200))
+    return np.asarray(image)
 
 
-def sheet(dirs, path, cols=6):
-    pics = []
-    for d in dirs:
-        v = REC.read_video(os.path.join(d, "frames.mkv"))
-        pics.append(v[len(v) // 2])
-    pics = pics[:len(pics) // cols * cols]
-    Image.fromarray(np.concatenate([np.concatenate(pics[i:i + cols], 1) for i in range(0, len(pics), cols)], 0)).save(path)
+def where_is_he(clip, scene, number):
+    """In words, for one picture."""
+    man = scene.man()
+    if not man:
+        return "he is not in this coach"
+    x, z = clip["pose"][number, :2]
+    distance = math.hypot(man.x - x, man.z - z)
+    in_view = clip["threat"][number, 0].sum() > 0
+    return f"he is {distance:.1f} m away, {'in' if in_view else 'out of'} view"
+
+
+def ride_video(ride, path):
+    """ride: the folders of its clips"""
+    video, before = None, None
+    for folder in ride:
+        clip, scene = load(folder)
+        fps = int(clip["fps"])
+        below = f"coach: {scene.mix}"
+        if before:
+            below += f"   |   changed in the dark: {changes(before, scene)}"
+        for number, picture in enumerate(read_pictures(folder)):
+            doing = DOING.get(str(clip["doing"][clip["tick"][number]]), "")
+            where = where_is_he(clip, scene, number)
+            above = f"{os.path.basename(folder)}   {doing}   |   {where}"
+            image = with_caption(picture, above, below)
+            video = video or files.Video(path, image.shape[:2], fps)
+            video.add(image)
+        for _ in range(int(fps * 0.8)):  # the cut, about as the game shows it
+            video.add(np.zeros_like(image))
+        before = scene
+    video.close()
+
+
+def sheet(some, path, columns=6):
+    """One picture from the middle of each clip."""
+    pictures = []
+    for folder in some:
+        clip = read_pictures(folder)
+        pictures.append(clip[len(clip) // 2])
+    full_rows = len(pictures) // columns
+    rows = [
+        np.concatenate(pictures[row * columns : (row + 1) * columns], 1) for row in range(full_rows)
+    ]
+    Image.fromarray(np.concatenate(rows, 0)).save(path)
+
+
+# ---- the report
+
+
+class Totals:
+    """Counts of pictures, unless it says otherwise, over the clips of one split."""
+
+    def __init__(self):
+        self.clips = 0
+        self.pictures = 0
+        self.lookalike_clips = 0
+        self.rides = collections.Counter()  # of each kind of coach
+        self.doing = collections.Counter()
+        self.moving = 0
+        self.largest_moves = []  # of each clip
+        self.with_him = 0  # in the coach
+        self.standing = 0
+        self.close = 0  # within 3 m
+        self.visible = 0
+        self.plain = 0  # visible, and standing or within 2 m
+
+    def add(self, folder, clip, scene):
+        count = len(clip["pose"])
+        self.clips += 1
+        self.pictures += count
+        self.rides[scene.mix] += folder.endswith("-0")  # once for each ride
+        self.doing.update(clip["doing"][clip["tick"]].tolist())
+        moves = np.abs(clip["move"])
+        self.moving += int((moves[:, :2].sum(1) > 1e-3).sum())
+        self.largest_moves.append(moves.max(0))
+        self.lookalike_clips += any(person.kind == "lookalike" for person in scene.people)
+        man = scene.man()
+        if man:
+            distance = np.hypot(clip["pose"][:, 0] - man.x, clip["pose"][:, 1] - man.z)
+            visible = clip["pixels"][:, render.KIND["man"]] > 60
+            self.with_him += count
+            self.standing += count * man.standing
+            self.close += int((distance < 3).sum())
+            self.visible += int(visible.sum())
+            self.plain += int((visible & ((distance < 2) | man.standing)).sum())
+
+    def lines(self, split, fps):
+        rides, pictures = sum(self.rides.values()), self.pictures
+        with_him = max(self.with_him, 1)
+        mixes = [
+            f"{mix} {count / rides:.0%} (planned {world.MIX[mix]:.0%})"
+            for mix, count in self.rides.most_common()
+        ]
+        doing = [f"{name} {count / pictures:.0%}" for name, count in self.doing.most_common()]
+        forward, sideways, turn, tilt = np.max(self.largest_moves, 0)
+        return [
+            f"{split}: {self.clips} clips from {rides} rides, {pictures:,} pictures "
+            f"at {fps} a second = {pictures / fps / 3600:.2f} hours",
+            "  kind of coach, by ride: " + ", ".join(mixes),
+            f"  he is in the coach in {self.with_him / pictures:.0%} of pictures (planned 80%), "
+            f"standing in {self.standing / with_him:.0%} of those (planned 40%), "
+            f"within 3 m in {self.close / with_him:.0%} (planned 30%)",
+            f"  he is really visible in {self.visible / pictures:.0%} of all pictures; "
+            f"standing or within 2 m and visible in {self.plain / pictures:.0%} (planned 10%)",
+            f"  clips with a lookalike: {self.lookalike_clips / self.clips:.0%} (planned 25%)   "
+            f"pictures with the player moving: {self.moving / pictures:.0%}",
+            "  what the player does: " + ", ".join(doing),
+            f"  largest movement between two pictures: forward {forward:.3f} m, "
+            f"sideways {sideways:.3f} m, turn {turn:.2f} rad, tilt {tilt:.2f} rad",
+            "",
+        ]
+
+
+def read_back(folder):
+    """Reads the videos of a clip in full.
+    -> folder, whether they are complete, brightness, share of black pictures"""
+    pictures = read_pictures(folder)
+    views = files.read_video(os.path.join(folder, "views.mkv"))
+    clip, _ = load(folder)
+    complete = len(pictures) == len(clip["pose"]) and len(views) == len(clip["view_pose"])
+    black = pictures.reshape(len(pictures), -1)[::5].mean(1) < 8
+    return folder, complete, pictures[::15].mean(), float(black.mean())
 
 
 def report(root):
-    say, bad = [], []
-    for split in REC.SPLITS:
-        ds = clips(root, split)
-        if not ds:
-            continue
-        n = man = stand = close = seen = shown = moving = white = 0
-        mix, doing, moves = collections.Counter(), collections.Counter(), []
-        for d in ds:
-            c = load(d)
-            T, sc = len(c["pose"]), c["scene"]
-            for k in ("move", "threat", "fan", "pixels"):
-                if len(c[k]) != T or not np.isfinite(c[k]).all():
-                    bad.append(f"{d}: {k}")
-            n += T
-            mix[sc["mix"]] += d.endswith("-0")
-            doing.update(c["doing"][c["tick"]].tolist())
-            moving += int((np.abs(c["move"][:, :2]).sum(1) > 1e-3).sum()); moves.append(np.abs(c["move"]).max(0))
-            white += any(p["kind"] == "lookalike" for p in sc["people"])
-            m = [p for p in sc["people"] if p["kind"] == "man"]
-            if m:
-                dist = np.hypot(c["pose"][:, 0] - m[0]["x"], c["pose"][:, 1] - m[0]["z"])
-                px = c["pixels"][:, R.K["man"]] > 60
-                man += T; stand += T * (m[0]["seat"] < 0); close += int((dist < 3).sum()); shown += int(px.sum()); seen += int((px & ((dist < 2) | (m[0]["seat"] < 0))).sum())
-        rides = sum(mix.values())
-        fps = int(c["fps"])
-        say += [f"{split}: {len(ds)} clips from {rides} rides, {n:,} pictures at {fps} a second = {n / fps / 3600:.2f} hours",
-                "  kind of coach, by ride: " + ", ".join(f"{k} {v / rides:.0%} (planned {W.MIX[k]:.0%})" for k, v in mix.most_common()),
-                f"  he is in the coach in {man / n:.0%} of pictures (planned 80%), standing in {stand / max(man, 1):.0%} of those (planned 40%), within 3 m in {close / max(man, 1):.0%} (planned 30%)",
-                f"  he is really visible in {shown / n:.0%} of all pictures; standing or within 2 m and visible in {seen / n:.0%} (planned 10%)",
-                f"  clips with a lookalike: {white / len(ds):.0%} (planned 25%)   pictures with the player moving: {moving / n:.0%}",
-                "  what the player does: " + ", ".join(f"{k} {v / n:.0%}" for k, v in doing.most_common()),
-                "  largest movement between two pictures: forward %.3f m, sideways %.3f m, turn %.2f rad, tilt %.2f rad" % tuple(np.max(moves, 0)), ""]
-    # a random share of the videos is read back in full
-    ds = [d for s in REC.SPLITS for d in clips(root, s)]
-    pick = [ds[i] for i in np.random.default_rng(0).permutation(len(ds))[:60]]
-    def look(d):
-        v, o = REC.read_video(os.path.join(d, "frames.mkv")), REC.read_video(os.path.join(d, "views.mkv"))
-        c = load(d)
-        return d, len(v) == len(c["pose"]) and len(o) == len(c["view_pose"]), v[::15].mean(), float((v.reshape(len(v), -1)[::5].mean(1) < 8).mean())
-    with ThreadPoolExecutor(4) as ex:
-        got = list(ex.map(look, pick))
-    bad += [f"{d}: video length" for d, ok, *_ in got if not ok] + [f"{d}: black pictures" for d, _, _, b in got if b > 0]
-    lum = [g[2] for g in got]
-    say += [f"{len(pick)} clips read back in full: average brightness {np.mean(lum):.0f} of 255 (from {min(lum):.0f} to {max(lum):.0f})",
-            f"problems: {len(bad)}"] + bad[:20]
-    return "\n".join(say)
+    lines, problems = [], []
+    for split in record.SPLITS:
+        totals = Totals()
+        for folder in folders(root, split):
+            clip, scene = load(folder)
+            for name in ("move", "threat", "fan", "pixels"):
+                if len(clip[name]) != len(clip["pose"]) or not np.isfinite(clip[name]).all():
+                    problems.append(f"{folder}: {name}")
+            totals.add(folder, clip, scene)
+        if totals.clips:
+            lines += totals.lines(split, int(clip["fps"]))
+
+    everything = [folder for split in record.SPLITS for folder in folders(root, split)]
+    some = np.random.default_rng(0).permutation(len(everything))[:60]
+    with ThreadPoolExecutor(4) as pool:
+        checked = list(pool.map(read_back, [everything[i] for i in some]))
+    problems += [f"{folder}: video length" for folder, complete, _, _ in checked if not complete]
+    problems += [f"{folder}: black pictures" for folder, _, _, black in checked if black > 0]
+    bright = [brightness for _, _, brightness, _ in checked]
+    lines += [
+        f"{len(checked)} clips read back in full: average brightness {np.mean(bright):.0f} of 255 "
+        f"(from {min(bright):.0f} to {max(bright):.0f})",
+        f"problems: {len(problems)}",
+        *problems[:20],
+    ]
+    return "\n".join(lines)
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--data", default="data")
-    p.add_argument("--out", default="review")
-    p.add_argument("--rides", type=int, default=6)
-    a = p.parse_args()
-    os.makedirs(a.out, exist_ok=True)
-    txt = report(a.data)
-    print(txt)
-    with open(os.path.join(a.out, "report.txt"), "w", encoding="utf-8") as f:
-        f.write(txt + "\n")
-    ds = clips(a.data, "train")
-    rides = collections.OrderedDict()
-    for d in ds:
-        rides.setdefault(os.path.basename(d)[:-2], []).append(d)
-    kinds = {}
-    for r, dd in rides.items():                                           # one ride of each kind of coach, with him in it
-        s = json.load(open(os.path.join(dd[0], "scene.json")))
-        if any(q["kind"] == "man" for q in s["people"]) and s["seated_view"] < 0:
-            kinds.setdefault(s["mix"], r)
-    todo = [(rides[r], os.path.join(a.out, f"ride-{r}-{k}.mp4")) for k, r in list(kinds.items())[:a.rides]]
-    with ThreadPoolExecutor(3) as ex:
-        list(ex.map(lambda t: ride_video(*t), todo))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default="data")
+    parser.add_argument("--out", default="review")
+    parser.add_argument("--rides", type=int, default=6, help="how many to make videos of")
+    args = parser.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    text = report(args.data)
+    print(text)
+    with open(os.path.join(args.out, "report.txt"), "w", encoding="utf-8") as file:
+        file.write(text + "\n")
+
+    training = folders(args.data, "train")
+    rides = collections.defaultdict(list)
+    for folder in training:
+        rides[os.path.basename(folder)[:-2]].append(folder)
+    # one ride of each kind of coach, with him in it
+    examples = {}
+    for ride, ride_folders in rides.items():
+        scene = clips.read_scene(ride_folders[0])
+        if scene.man() and scene.seated_view < 0:
+            examples.setdefault(scene.mix, ride)
+    with ThreadPoolExecutor(3) as pool:
+        videos = [
+            pool.submit(ride_video, rides[ride], os.path.join(args.out, f"ride-{ride}-{mix}.mp4"))
+            for mix, ride in list(examples.items())[: args.rides]
+        ]
+    for video in videos:
+        video.result()  # raises what went wrong
     for i in range(2):
-        sheet([ds[j] for j in np.random.default_rng(i).permutation(len(ds))[:36]], os.path.join(a.out, f"sheet-{i}.png"))
+        some = np.random.default_rng(i).permutation(len(training))[:36]
+        sheet([training[j] for j in some], os.path.join(args.out, f"sheet-{i}.png"))
 
 
 if __name__ == "__main__":

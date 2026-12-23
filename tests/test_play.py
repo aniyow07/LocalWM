@@ -1,53 +1,72 @@
+"""The coach without rules, and how the mouse turns the head."""
+
 import numpy as np
 
-from lastlocal import driver as D
-from lastlocal import play as P
-from lastlocal import world as W
-from lastlocal.play import FPS, Coach
+from lastlocal import driver, world
+from lastlocal.coach import DOWN, FPS, MAX_TILT, MAX_TURN, UP, Coach, Head
 
 
 def test_things_change_only_in_the_dark_and_nobody_stands_in_the_player():
     for seed in range(1, 9):
-        c, dark = Coach(seed), 0
+        coach, changes = Coach(seed), 0
         rng = np.random.default_rng(seed)
         for _ in range(60 * FPS):
-            before = c.scene
-            c.step(int(rng.integers(-1, 2)), int(rng.integers(-1, 2)), float(rng.normal()) * .1, 0.0)
-            if c.scene is not before:
-                assert c.changed and c.light() == 0
-                dark += 1
-            assert not W.blocked(c.scene, c.body.x, c.body.z)
-        assert c.cuts == dark and 3 <= dark <= 7
+            before = coach.scene
+            forward, right = int(rng.integers(-1, 2)), int(rng.integers(-1, 2))
+            coach.step(forward, right, float(rng.normal()) * 0.1, 0.0)
+            if coach.scene is not before:
+                assert coach.changed
+                assert coach.light() == 0
+                changes += 1
+            assert not world.blocked(coach.scene, coach.body.x, coach.body.z)
+        assert coach.cuts == changes
+        assert 3 <= changes <= 7
 
 
 def test_the_network_is_told_what_really_moved():
-    c = Coach(3)
-    c.body.x, c.body.z, c.body.yaw = -W.END_X, 0.0, np.pi       # against the end wall: the key is down, nothing moves
-    moved = [c.step(1, 0, 0.0, 0.0) for _ in range(5)]
-    assert abs(moved[-1][0]) < 1e-6
-    y = c.body.yaw
-    m = c.step(0, 0, .1, 0.0)
-    assert abs(m[2] - .1) < 1e-6 and abs(c.body.yaw - y - .1) < 1e-6 and D.TICKS % FPS == 0
+    coach = Coach(3)
+    body = coach.body
+    # against the end wall: the key is down, but nothing moves
+    body.x, body.z, body.yaw = -world.END_X, 0.0, np.pi
+    for _ in range(5):
+        moved = coach.step(1, 0, 0.0, 0.0)
+    assert abs(moved[0]) < 1e-6
+    yaw = body.yaw
+    moved = coach.step(0, 0, 0.1, 0.0)
+    assert abs(moved[2] - 0.1) < 1e-6
+    assert abs(body.yaw - yaw - 0.1) < 1e-6
+
+
+def test_a_picture_takes_a_whole_number_of_ticks():
+    assert driver.TICKS % FPS == 0
 
 
 def test_lights_fail_on_request():
-    c = Coach(5)
-    c.fail()
-    seen = []
+    coach, light = Coach(5), []
+    coach.fail()
     for _ in range(3 * FPS):
-        c.step(0, 0, 0.0, 0.0); seen.append(c.light())
-    assert min(seen) == 0 and seen[-1] == 1 and c.cuts == 1
+        coach.step(0, 0, 0.0, 0.0)
+        light.append(coach.light())
+    assert min(light) == 0
+    assert light[-1] == 1
+    assert coach.cuts == 1
 
 
 def test_the_head_follows_the_mouse_within_what_the_footage_shows():
-    h, yaw, pitch = P.Head(), 0.0, 0.0
-    for i in range(60):                                                 # one quick flick of 0.5 radians and a pull upwards
-        a, b = h.follow(.25 if i < 2 else 0.0, .3 if i < 4 else 0.0, pitch)
-        yaw += a; pitch += b
-        assert abs(a) <= P.TURN / P.FPS + 1e-9 and abs(b) <= P.TILT / P.FPS + 1e-9
-    assert abs(yaw - .5) < 1e-3 and abs(pitch - P.UP) < 1e-3            # it gets there, and no further up than the footage
-    for i in range(100):
-        a, b = h.follow(5.0, -1.0, pitch); pitch += b
-    assert abs(pitch - P.DOWN) < 1e-3
-    left = sum(h.follow(0, 0, pitch)[0] for _ in range(100))
-    assert left < 1.0                                                   # a wild swipe soon ends
+    head, yaw, pitch = Head(), 0.0, 0.0
+    # one quick flick of 0.5 radians, and a pull upwards
+    for i in range(60):
+        turned, tilted = head.follow(0.25 if i < 2 else 0.0, 0.3 if i < 4 else 0.0, pitch)
+        yaw += turned
+        pitch += tilted
+        assert abs(turned) <= MAX_TURN / FPS + 1e-9
+        assert abs(tilted) <= MAX_TILT / FPS + 1e-9
+    # it gets there, and no further up than the footage
+    assert abs(yaw - 0.5) < 1e-3
+    assert abs(pitch - UP) < 1e-3
+
+    for _ in range(100):
+        pitch += head.follow(5.0, -1.0, pitch)[1]
+    assert abs(pitch - DOWN) < 1e-3
+    # a wild swipe soon ends
+    assert sum(head.follow(0, 0, pitch)[0] for _ in range(100)) < 1.0
