@@ -128,15 +128,17 @@ class Latents:
                     break
                 s = int(rng.integers(last + 1))
         mem, ok = np.zeros((R,) + self.lat.shape[2:], np.float32), np.zeros(R, bool)
+        seen_from = np.zeros((R, 5), np.float32)
         if rng.random() >= no_memory:
             p = self.pose[c, s + int(rng.integers(F)) if ref is None else ref]
             fr, vi = choose(self.pose[c, :s], self.vpose[c, :REFS], p)
             got = [self.lat[c, j] for j in fr] + [self.vlat[c, j] for j in vi]
+            views = [self.pose[c, j] for j in fr] + [self.vpose[c, j] for j in vi]
             if rng.random() < .3:                               # sometimes only a few, so that any number works
                 got = got[:int(rng.integers(1, R + 1))]
-            mem[:len(got)], ok[:len(got)] = got, True
+            mem[:len(got)], ok[:len(got)], seen_from[:len(got)] = got, True, views[:len(got)]
         i = slice(s, s + F)
-        return self.lat[c, i].astype("f4"), self.sig[c, i], self.threat[c, i].astype("f4"), mem, ok, np.bool_(s == 0)
+        return self.lat[c, i].astype("f4"), self.sig[c, i], self.threat[c, i].astype("f4"), mem, ok, np.bool_(s == 0), self.pose[c, i], seen_from
 
     def batch(self, n, rng, **kw):
         return tuple(np.stack(x) for x in zip(*[self.window(rng, **kw) for _ in range(n)]))

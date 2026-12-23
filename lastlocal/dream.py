@@ -26,7 +26,7 @@ class Dream:
         self.raw = z(net.depth, M.N, net.heads, R, dh)                      # recalled keys before their rotation
         self.empty = z(net.depth, M.N, net.heads, 0, dh)
         self.mask = z(1, S + 1, dt=torch.bool)
-        self.sig, self.threat = z(M.SIGNALS), z(M.THREAT, M.GH, M.GW)
+        self.sig, self.threat = z(M.SIGNALS), z(net.maps, M.GH, M.GW)
         self.ts = torch.linspace(1, 0, steps + 1, device=self.dev)
         self.tau = torch.full((1,), tau, device=self.dev)
         self.zero = torch.zeros(1, device=self.dev)
@@ -46,6 +46,12 @@ class Dream:
         self.mask.zero_(); self.mask[0, -1] = True
         self.gen.manual_seed(seed)
 
+    def _maps(self, threat, pose):
+        t = torch.as_tensor(threat)
+        if self.net.maps > M.THREAT:
+            t = torch.cat((t.float(), M.place_map(torch.as_tensor(np.asarray(pose, "f4")))))
+        return t.to(self.dev, self.dt)
+
     def _recall(self, pose, fresh):
         """Puts the views nearest to this pose into the recalled slots; at most `fresh` new ones a frame."""
         old = max(0, (self.n - M.PAST + KEEP - 1) // KEEP)                  # frames that have left the window
@@ -56,7 +62,8 @@ class Dream:
         free = [i for i, s in enumerate(self.slots[:self.n_recall]) if s is None] + [i for i, s in enumerate(self.slots) if s is not None and s not in want]
         for w, i in zip(new, free):
             z = (self.bank if w[0] == "f" else self.refs)[w[1]].to(self.dev, self.dt)
-            _, k, v = self.net(z, self.zero, torch.zeros_like(self.sig), torch.zeros_like(self.threat), self.sid[2], self.zero, self.empty, self.empty)
+            seen_from = (self.poses if w[0] == "f" else self.ref_pose)[w[1]]
+            _, k, v = self.net(z, self.zero, torch.zeros_like(self.sig), self._maps(torch.zeros(M.THREAT, M.GH, M.GW), seen_from), self.sid[2], self.zero, self.empty, self.empty)
             self.raw[:, :, :, i:i + 1], self.V[:, :, :, i:i + 1] = k, v
             self.slots[i], self.mask[0, i] = w, True
         # recalled frames always count as MEM_POS frames before the oldest one in the window
@@ -101,7 +108,7 @@ class Dream:
         self.n += 1
 
     def _inputs(self, sig, threat, pose, fresh):
-        self.sig.copy_(torch.as_tensor(sig)); self.threat.copy_(torch.as_tensor(threat))
+        self.sig.copy_(torch.as_tensor(sig)); self.threat.copy_(self._maps(threat, pose))
         self._recall(np.asarray(pose), fresh)
 
     @torch.inference_mode()

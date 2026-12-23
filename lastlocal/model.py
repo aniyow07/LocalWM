@@ -24,6 +24,35 @@ MEM_POS = -4                    # recalled frames all count as this many frames 
 SIG_SCALE = (16.0, 30.0, 5.0, 30.0, 1.0, 1.0, 1.0, 1.0)     # brings each movement to a size of about 1
 
 
+ROOM = (9.0, 2.6, 1.6)          # half the coach's length, its height, half its width, in metres (world.py)
+WAVES = ((36.0, 12.0, 4.0, 1.5), (5.2, 2.0, 0.8), (6.4, 2.0, 0.8))      # metres, along, up and across the coach
+PLACE = 2 * sum(map(len, WAVES)) + 9
+
+
+def place_map(pose):
+    """Which spot of the empty coach each cell of a picture looks at, from the camera alone. pose [..., 5]: x, z, yaw, pitch,
+    eye height. -> [..., PLACE, 9, 16]: waves of the point where the ray meets the coach's shell, how near it is, the ray,
+    and where the camera stands. It says nothing about people, bags or doors."""
+    p = pose.float()
+    w = 2 * math.pi
+    tx = math.tan(math.radians(75.0) / 2)
+    sx = ((torch.arange(GW, device=p.device) + .5) / GW * 2 - 1) * tx
+    sy = (1 - (torch.arange(GH, device=p.device) + .5) / GH * 2) * tx * GH / GW
+    sy, sx = torch.meshgrid(sy, sx, indexing="ij")
+    x, z, yaw, tilt, eye = (p[..., i, None, None] for i in range(5))
+    f, r = (yaw.cos() * tilt.cos(), tilt.sin(), yaw.sin() * tilt.cos()), (-yaw.sin(), torch.zeros_like(yaw), yaw.cos())
+    u = (r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0])
+    d = torch.stack([f[i] + sx * r[i] + sy * u[i] for i in range(3)], -3)
+    d = d / d.norm(dim=-3, keepdim=True)
+    at = torch.stack([v.expand(d[..., 0, :, :].shape) for v in (x, eye, z)], -3)
+    hi, lo = (torch.tensor(v, device=p.device)[:, None, None] for v in (ROOM, (-ROOM[0], 0.0, -ROOM[2])))
+    far = (torch.where(d > 0, hi - at, lo - at) / torch.where(d > 0, d.clamp(min=1e-6), d.clamp(max=-1e-6))).amin(-3, keepdim=True).clamp(.05, 30)
+    hit = at + far * d
+    out = [fn(hit[..., i, :, :] * w / l) for i, ls in enumerate(WAVES) for l in ls for fn in (torch.sin, torch.cos)]
+    cam = [torch.sin(at[..., 0, :, :] * w / 36), torch.cos(at[..., 0, :, :] * w / 36), torch.sin(at[..., 0, :, :] * w / 6), torch.cos(at[..., 0, :, :] * w / 6), at[..., 2, :, :] / ROOM[2]]
+    return torch.cat((torch.stack(out + cam, -3), d, 1 / (1 + far)), -3)
+
+
 def to_net(pic):
     """uint8 [..., H, W, 3] -> float [..., 3, H, W] from -1 to 1"""
     return (pic.float() / 255).sqrt().movedim(-1, -3) * 2 - 1
@@ -80,10 +109,11 @@ class Block(nn.Module):
 
 
 class NextFrame(nn.Module):
-    def __init__(self, d=384, depth=8, heads=6, c=C):
+    def __init__(self, d=384, depth=8, heads=6, c=C, maps=THREAT):
+        """maps: channels that come with each picture: the map of where he appears, and with PLACE more also `place_map`."""
         super().__init__()
-        self.d, self.depth, self.heads, self.c = d, depth, heads, c
-        self.inp = nn.Linear(c + THREAT, d)
+        self.d, self.depth, self.heads, self.c, self.maps = d, depth, heads, c, maps
+        self.inp = nn.Linear(c + maps, d)
         self.pos = nn.Parameter(torch.randn(N, d) * 0.02)
         self.t_mlp = nn.Sequential(nn.Linear(256, d), nn.SiLU(), nn.Linear(d, d))
         self.a_mlp = nn.Sequential(nn.Linear(SIGNALS, d), nn.SiLU(), nn.Linear(d, d))
@@ -97,7 +127,7 @@ class NextFrame(nn.Module):
             nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
 
     def train_pass(self, z, t, sig, threat, stream, pos, mask):
-        """All frames of B windows at once. z [B, S, C, 9, 16], t [B, S], sig [B, S, 8], threat [B, S, 3, 9, 16], stream [S],
+        """All frames of B windows at once. z [B, S, C, 9, 16], t [B, S], sig [B, S, 8], threat [B, S, maps, 9, 16], stream [S],
         pos [S], mask [B, S, S]: row i says which frames frame i may see. -> velocity, shaped like z"""
         ang = t.float()[..., None] * 1000.0 * self.tf.float()
         cond = self.t_mlp(torch.cat((ang.cos(), ang.sin()), -1)) + self.a_mlp(sig * self.scale) + self.stream(stream)
@@ -112,7 +142,7 @@ class NextFrame(nn.Module):
         return self.out(_norm(x) * (1 + s) + b).transpose(2, 3).reshape(z.shape)
 
     def forward(self, z, t, sig, threat, stream, pos, K, V, mask=None):
-        """One frame, one pass. z [C, 9, 16], t [1], sig [8], threat [3, 9, 16], stream [1], pos [1], mask [1, slots + 1].
+        """One frame, one pass. z [C, 9, 16], t [1], sig [8], threat [maps, 9, 16], stream [1], pos [1], mask [1, slots + 1].
         K, V [depth, N, heads, slots, dh]. -> velocity [C, 9, 16], keys and values [depth, N, heads, 1, dh]"""
         dt = self.inp.weight.dtype
         ang = t.float() * 1000.0 * self.tf.float()

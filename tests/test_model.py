@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 
 from lastlocal import clips as CL
@@ -7,9 +8,9 @@ from lastlocal import train as T
 from lastlocal.dream import KEEP, Dream
 
 
-def net(seed=0):
+def net(seed=0, maps=M.THREAT):
     torch.manual_seed(seed)
-    n = M.NextFrame(64, 2, 2)
+    n = M.NextFrame(64, 2, 2, maps=maps)
     for p in n.parameters():                                    # the zero-initialised parts would hide everything
         if p.abs().sum() == 0:
             torch.nn.init.normal_(p, std=.05)
@@ -19,7 +20,7 @@ def net(seed=0):
 def window(B=2, seed=0):
     g, F = torch.Generator().manual_seed(seed), T.F
     r = lambda *s: torch.randn(s, generator=g)
-    return r(B, F, 16, 9, 16), r(B, F, 8) * .1, r(B, F, 3, 9, 16).abs(), r(B, 8, 16, 9, 16), torch.ones(B, 8, dtype=torch.bool), torch.zeros(B, dtype=torch.bool)
+    return r(B, F, 16, 9, 16), r(B, F, 8) * .1, r(B, F, 3, 9, 16).abs(), r(B, 8, 16, 9, 16), torch.ones(B, 8, dtype=torch.bool), torch.zeros(B, dtype=torch.bool), r(B, F, 5) * .3, r(B, 8, 5) * .3
 
 
 def velocity(n, b, seed=1):
@@ -52,25 +53,41 @@ def test_empty_slots_are_ignored():
     assert not torch.allclose(velocity(n, a), velocity(n, b), atol=1e-3)
 
 
-def test_playing_gives_what_training_taught():
+@pytest.mark.parametrize("maps", [M.THREAT, M.THREAT + M.PLACE])
+def test_playing_gives_what_training_taught(maps):
     """The cached, frame-by-frame network and the long training pass are the same function."""
-    n = net()
-    lat, sig, threat, mem, ok, _ = window(1)
-    R, F = M.RECALL, T.F
-    stream, pos, see = T.layout("cpu")
-    x, t = torch.randn(1, F, 16, 9, 16), torch.full((1, F), .6)
-    see = see[None].clone(); see[:, R:, :R] = True
+    n = net(maps=maps)
+    b = window(1)
+    lat, sig, threat, mem, _, _, pose, mem_pose = b
+    F, t = T.F, torch.full((1, T.F), .6)
+    tr = T.Trainer(n, "cpu")
+    keep, T.TAU = T.TAU, 0.0                                    # no noise on the recalled frames
     with torch.no_grad():
-        want = n.train_pass(torch.cat((mem, lat, x), 1), torch.cat((torch.zeros(1, R + F), t), 1), torch.cat((torch.zeros(1, R, 8), sig, sig), 1),
-                            torch.cat((torch.zeros(1, R, 3, 9, 16), threat, threat), 1), stream, pos, see)[0, R + F:]
-    d, pose = Dream(n), np.zeros(5, "f4")
-    d.reset(mem[0], np.zeros((8, 5), "f4"))
+        want, x, _ = tr.run(b, t, t * 0, torch.Generator().manual_seed(0))
+    T.TAU = keep
+    d = Dream(n)
+    d.reset(mem[0], mem_pose[0].numpy())
     for i in range(F):
         with torch.inference_mode():
-            d._inputs(sig[0, i], threat[0, i], pose, 8); d._turn()
+            d._inputs(sig[0, i], threat[0, i], pose[0, i].numpy(), 8); d._turn()
             got = n(x[0, i], t[0, :1], d.sig, d.threat, d.sid[1], torch.tensor([i]), d.K, d.V, d.mask)[0]
-        assert torch.allclose(got, want[i], atol=2e-4), i
-        d.show(lat[0, i], sig[0, i], threat[0, i], pose)
+        assert torch.allclose(got, want[0, i], atol=2e-4), i
+        d.show(lat[0, i], sig[0, i], threat[0, i], pose[0, i].numpy())
+
+
+def test_the_place_map_agrees_with_the_renderer():
+    """A cell's point on the coach's shell, projected with the renderer's own camera, lands in that cell."""
+    from lastlocal import render as R
+    for pose in ([3.0, .2, .4, .1, 1.55], [-7.0, 0, 2.9, -.3, 1.55], [0, -1.0, -1.6, 0, 1.2]):
+        m = M.place_map(torch.tensor(pose))
+        assert m.shape == (M.PLACE, 9, 16) and torch.isfinite(m).all() and m.abs().max() <= 1.001
+        far, d = 1 / m[-1] - 1, m[-4:-1]
+        hit = torch.stack([d[0] * far + pose[0], d[1] * far + pose[4], d[2] * far + pose[1]], -1).numpy().reshape(-1, 3)
+        c = np.c_[hit, np.ones(len(hit))] @ (R.projection() @ R.view_matrix(pose[0], pose[4], pose[1], pose[2], pose[3])).T
+        s = c[:, :2] / c[:, 3:]
+        col, row = np.meshgrid(np.arange(16), np.arange(9))
+        assert np.allclose((s[:, 0] + 1) * 8 - .5, col.ravel(), atol=.01) and np.allclose((1 - s[:, 1]) * 4.5 - .5, row.ravel(), atol=.01)
+        assert np.allclose(np.maximum.reduce([abs(hit[:, 0]) / 9, abs(hit[:, 2]) / 1.6, abs(hit[:, 1] / 1.3 - 1)]), 1, atol=1e-3)
 
 
 def test_a_long_dream_keeps_the_right_frames():

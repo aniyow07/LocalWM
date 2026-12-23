@@ -59,7 +59,7 @@ class Trainer:
 
     def run(self, b, t, tau, g, ctx=None):
         """One pass over a batch from clips.Latents. -> velocity and noisy targets, noise"""
-        lat, sig, threat, mem, ok, _ = b
+        lat, sig, threat, mem, ok, _, pose, mem_pose = b
         R = M.RECALL
         rnd = lambda x: torch.randn(x.shape, device=self.dev, generator=g)
         ex = lambda x: x[:, :, None, None, None]
@@ -67,6 +67,8 @@ class Trainer:
         noisy = (1 - ex(t)) * lat + ex(t) * eps
         z = torch.cat(((1 - ex(mt)) * mem + ex(mt) * rnd(mem), (1 - ex(tau)) * (lat if ctx is None else ctx) + ex(tau) * rnd(lat), noisy), 1)
         zs, zt = sig.new_zeros(len(sig), R, sig.shape[2]), threat.new_zeros(len(sig), R, *threat.shape[2:])
+        if self.net.maps > M.THREAT:                                    # told where every picture was seen from
+            threat, zt = torch.cat((threat, M.place_map(pose)), 2), torch.cat((zt, M.place_map(mem_pose)), 2)
         see = self.see.repeat(len(lat), 1, 1)
         see[:, R:, :R] = ok[:, None]
         with torch.autocast(self.dev, torch.bfloat16, enabled=self.dev == "cuda"):
@@ -125,7 +127,7 @@ def response(net, lat, dev, batches=8):
     """How much the drawn picture depends on each thing the model is told: the change when that thing is replaced by another
     window's, as a share of the picture's size. Near 0 means the model ignores it."""
     tr, out = Trainer(net.float(), dev), {}
-    parts = {"forward, sideways": (1, slice(0, 2)), "turn": (1, slice(2, 3)), "tilt": (1, slice(3, 4)), "fan": (1, slice(4, 6)), "doors": (1, slice(6, 8)), "him": (2, slice(None))}
+    parts = {"forward, sideways": (1, slice(0, 2)), "turn": (1, slice(2, 3)), "tilt": (1, slice(3, 4)), "fan": (1, slice(4, 6)), "doors": (1, slice(6, 8)), "him": (2, slice(None)), "place": (6, slice(None))}
     for i in range(batches):
         b = [torch.from_numpy(np.asarray(x)).to(dev) for x in lat.batch(4, np.random.default_rng([3, i]), no_memory=0)]
         t = torch.full(b[0].shape[:2], .8, device=dev)
@@ -133,6 +135,8 @@ def response(net, lat, dev, batches=8):
         with torch.no_grad():
             base = x0(b)
             for k, (j, s) in parts.items():
+                if j == 6 and net.maps == M.THREAT:
+                    continue
                 c = list(b); c[j] = b[j].clone(); c[j][:, :, s] = b[j].roll(1, 0)[:, :, s]
                 out.setdefault(k, []).append(((x0(c) - base)[:, 8:].std() / base[:, 8:].std()).item())
     return {k: round(float(np.mean(v)), 3) for k, v in out.items()}
@@ -162,7 +166,12 @@ def train(a, dev):
     os.makedirs(a.out, exist_ok=True)
     lat = CL.Latents(os.path.join(a.data, "train.npz"), a.skip, F, a.only, a.first, a.length)
     val = lat if a.only else CL.Latents(os.path.join(a.data, "val.npz"), a.skip)
-    net = M.NextFrame(a.d, a.depth, a.heads, lat.lat.shape[2]).to(dev)
+    net = M.NextFrame(a.d, a.depth, a.heads, lat.lat.shape[2], M.THREAT + (M.PLACE if a.place else 0)).to(dev)
+    if a.init:
+        sd = torch.load(a.init, map_location=dev, weights_only=True)["ema"]
+        w, new = sd["inp.weight"], torch.zeros_like(net.inp.weight)
+        new[:, :w.shape[1]] = w                                         # what it is newly told starts out changing nothing
+        net.load_state_dict({**sd, "inp.weight": new})
     ema, step = copy.deepcopy(net).requires_grad_(False).eval(), 0
     ps, es = list(net.parameters()), list(ema.parameters())
     opt = torch.optim.AdamW(ps, lr=a.lr, betas=(.9, .99), weight_decay=0.0, fused=dev == "cuda")
@@ -179,7 +188,7 @@ def train(a, dev):
     print(f"{M.params(net) / 1e6:.1f}M parameters, {lat.n} clips of {lat.T} frames, from step {step}", flush=True)
 
     def save():
-        torch.save({"size": dict(d=a.d, depth=a.depth, heads=a.heads, c=net.c), "net": net.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
+        torch.save({"size": dict(d=a.d, depth=a.depth, heads=a.heads, c=net.c, maps=net.maps), "net": net.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
                     "step": step}, path + ".tmp")
         REC.finish(path + ".tmp", path)
 
@@ -228,6 +237,8 @@ def main():
     p.add_argument("--d", type=int, default=384)
     p.add_argument("--depth", type=int, default=8)
     p.add_argument("--heads", type=int, default=6)
+    p.add_argument("--place", action="store_true", help="tell the model where each picture is seen from")
+    p.add_argument("--init", default="", help="a trained model to go on from")
     p.add_argument("--skip", default="full,facing,uniform", help="kinds of coach the three-minute game does not need")
     p.add_argument("--only", default="", help="learn a single clip")
     p.add_argument("--first", type=int, default=0)
