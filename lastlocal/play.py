@@ -3,9 +3,9 @@
   python -m lastlocal.play                                          # the simulator draws: the 3D coach the footage was made in
   python -m lastlocal.play --model runs/wm --ae runs/ae             # the network draws every picture
 
-WASD to walk, the mouse to look, F fails the lights now, F1 shows numbers, Esc gives the mouse back and then quits.
+WASD to walk, the mouse to look, F fails the lights now, M turns the sound off and on, F1 shows numbers, Esc gives the mouse back and then quits.
 
-Plain code moves the player, decides what changes in the dark and draws the fades. The network only draws lit pictures. After
+Plain code moves the player, decides what changes in the dark, draws the fades and makes the sounds. The network only draws lit pictures. After
 each failure of the lights it starts afresh from the first picture and eight reference views of the changed coach, which the
 simulator still draws; the network that is meant to draw them is not trained yet.
 """
@@ -166,6 +166,7 @@ def main():
     p.add_argument("--seed", type=int, default=0, help="which coach; 0 is a new one each time")
     p.add_argument("--mix", default="ordinary", choices=list(W.MIX))
     p.add_argument("--scale", type=int, default=5)
+    p.add_argument("--mute", action="store_true", help="no sound")
     p.add_argument("--test", type=float, default=0, help="play by itself for so many seconds and print the frame times")
     a = p.parse_args()
     import pygame as pg
@@ -178,6 +179,13 @@ def main():
     font, numbers, held = pg.font.Font(None, 26), bool(a.test), not a.test
     pg.event.set_grab(held); pg.mouse.set_visible(not held); pg.mouse.set_relative_mode(held) if hasattr(pg.mouse, "set_relative_mode") else None
     pg.mouse.get_rel()
+    speaker = None
+    if not (a.test or a.mute):
+        try:
+            from .sound import Speaker
+            speaker = Speaker(pg, a.seed)
+        except pg.error as e:
+            print(f"no sound: {e}")
     due, ms, start = time.perf_counter(), [], time.perf_counter()
     while True:
         for e in pg.event.get():
@@ -193,6 +201,8 @@ def main():
                 numbers = not numbers
             elif e.type == pg.KEYDOWN and e.key == pg.K_f:
                 coach.fail()
+            elif e.type == pg.KEYDOWN and e.key == pg.K_m and speaker:
+                speaker.on = not speaker.on
             else:
                 continue
             pg.event.set_grab(held); pg.mouse.set_visible(not held)
@@ -209,6 +219,8 @@ def main():
         moved = coach.step(fwd, right, *head.follow(mx * MOUSE, -my * MOUSE, coach.body.pitch))
         pic = artist.frame(coach, moved)
         ms.append((time.perf_counter() - t0) * 1000)
+        if speaker:
+            speaker.picture(coach, moved, 1 / FPS)
         light = coach.light()
         if light < 1:
             pic = (pic * light ** 2).astype(np.uint8)
