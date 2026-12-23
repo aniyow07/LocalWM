@@ -53,8 +53,9 @@ def levels(shape, dev, g):
 
 
 class Trainer:
-    def __init__(self, net, dev, compiled=False):
-        self.net, self.dev = net, dev
+    def __init__(self, net, dev, compiled=False, fade=0.0, black=None):
+        """fade: share of windows whose past gets darker or brighter than it should. black [C, 9, 16]: a black picture's latent."""
+        self.net, self.dev, self.fade, self.black = net, dev, fade, black
         self.fwd = torch.compile(net.train_pass) if compiled else net.train_pass
         self.stream, self.pos, self.see = layout(dev)
 
@@ -75,6 +76,17 @@ class Trainer:
             v = self.fwd(z, torch.cat((mt, tau, t), 1), torch.cat((zs, sig, sig), 1), torch.cat((zt, threat, threat), 1), self.stream, self.pos, see)
         return v[:, n + F:].float(), noisy, eps
 
+    def faded(self, z, g):
+        """The past z [B, F, C, 9, 16] with a level that wanders off, as the model's own pictures do. The encoder is nearly
+        linear in the square root of brightness, so darker means closer to black. Some colour and contrast wander too."""
+        B, n, C = z.shape[:3]
+        r = lambda *s: torch.rand(s, device=self.dev, generator=g)
+        norm = lambda *s: torch.randn(s, device=self.dev, generator=g)
+        up = ((torch.arange(n, device=self.dev) + 1 - r(B, 1) * n * .6) / (1 + r(B, 1) * n)).clamp(0, 1)[:, :, None, None, None]
+        k = 1 + up * (r(B, 1, 1, 1, 1) * 1.1 - .65)
+        tint = norm(B, 1, C, 1, 1) * .08 + torch.nn.functional.interpolate(norm(B, C, 2, 3) * .12, (M.GH, M.GW), mode="bilinear")[:, None]
+        return torch.where(r(B, 1, 1, 1, 1) < self.fade, self.black + k * (z - self.black) + up * tint, z)
+
     def loss(self, b, g, hat=False):
         lat, first = b[0], b[5]
         t, tau = levels(lat.shape[:2], self.dev, g)
@@ -86,6 +98,8 @@ class Trainer:
                 true = (ctx == lat).flatten(2).all(-1).all(-1, keepdim=True)
                 own = true & (torch.rand(t.shape, device=self.dev, generator=g) < HAT_FRAMES)
                 ctx = torch.where(own[:, :, None, None, None], noisy - t0[:, :, None, None, None] * v, ctx)
+        if self.fade:
+            ctx = self.faded(ctx, g)
         v, _, eps = self.run(b, t, tau, g, ctx)
         w = 1 + b[2][:, :, :1]                                          # cells he covers count up to twice
         if self.net.maps > M.THREAT + M.PLACE:
@@ -101,10 +115,10 @@ def load(path, dev, dt=None):
     return net.to(dev, dt).eval(), ck
 
 
-def dream(net, ae, lat, c, start, n, steps=8, recall=M.RECALL, given=8):
+def dream(net, ae, lat, c, start, n, steps=8, recall=M.RECALL, given=8, own=True):
     """Shows `given` recorded frames of clip c, then lets the model draw n more from the movements alone.
     -> its pictures, the recorded ones as the autoencoder gives them back"""
-    d = Dream(net, steps, recall=recall)
+    d = Dream(net, steps, recall=recall, own=own)
     d.reset(lat.vlat[c, :CL.REFS], lat.vpose[c, :CL.REFS], seed=c, things=None if lat.things is None else lat.things[c])
     z = []
     for i in range(start, start + given + n):
@@ -171,7 +185,7 @@ def dreams(a, net, ae, lat, dev):
         see = see[:, given + n - 1:] - see[:, given - 1:lat.T - n]
         picks = [(int(c), int(see[c].argmax())) for c in np.argsort(-see.max(1), kind="stable")[:a.dream]]
     for c, s in picks:
-        got, real = dream(net, ae, lat, c, s, n, a.denoise, a.recall, given)
+        got, real = dream(net, ae, lat, c, s, n, a.denoise, a.recall, given, not a.refs)
         out.append([AE.db(got[j:j + 15], real[j:j + 15]) for j in range(0, n, 15)])
         still = np.repeat(real[:1], len(real), 0)
         vids.append((got, real))
@@ -187,7 +201,9 @@ def dreams(a, net, ae, lat, dev):
                 face.append((j // 15, got[j, y:y + 32, x:x + 32], real[j, y:y + 32, x:x + 32]))
         print(json.dumps({"clip": str(lat.name[c]), "from": s, "dB, all": round(AE.db(got, real), 2), "dB, each second": [round(x, 1) for x in out[-1]],
                           "a still picture": round(AE.db(still, real), 2)}), flush=True)
-    tag = f"{a.split}-{a.denoise}-{a.recall}" + ("-near" if a.near else "")
+    tag = f"{a.split}-{a.denoise}-{a.recall}" + ("-near" if a.near else "") + ("-refs" if a.refs else "")
+    level = np.array([[[v[j:j + 15].mean() for j in range(0, n, 15)] for v in pair] for pair in vids])
+    print(json.dumps({"mean brightness off by, each second": np.abs(level[:, 0] - level[:, 1]).mean(0).round(1).tolist(), "of": round(float(level[:, 1].mean()), 1)}))
     if crowd:
         print(json.dumps({"where people are, mean dB, each second": [round(float(x), 2) for x in np.nanmean(crowd, 0)]}))
     if face:
@@ -205,7 +221,9 @@ def train(a, dev):
     os.makedirs(a.out, exist_ok=True)
     lat = CL.Latents(os.path.join(a.data, "train.npz"), a.skip, F, a.only, a.first, a.length)
     val = lat if a.only else CL.Latents(os.path.join(a.data, "val.npz"), a.skip)
-    net = M.NextFrame(a.d, a.depth, a.heads, lat.lat.shape[2], M.THREAT + (M.PLACE if a.place or a.people else 0) + (M.CROWD if a.people else 0)).to(dev)
+    net = M.NextFrame(a.d, a.depth, a.heads, lat.lat.shape[2], M.THREAT + (M.PLACE if a.place or a.people else 0) + (M.CROWD if a.people else 0) + (M.LIGHT if a.light else 0)).to(dev)
+    if a.light and not a.people:
+        raise SystemExit("--light goes with --people")
     if a.people and (lat.things is None or val.things is None):
         raise SystemExit("--people needs `python -m lastlocal.clips` first")
     if a.init:
@@ -225,7 +243,8 @@ def train(a, dev):
         ck = torch.load(path, map_location=dev, weights_only=True)
         net.load_state_dict(ck["net"]); ema.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"])
         step = ck["step"]
-    tr, ev = Trainer(net, dev, a.compile), Trainer(ema, dev)
+    black = AE.AE(os.path.join(a.data, "ae.pt"), dev).encode(np.zeros((1, *R.RES, 3), np.uint8))[0].to(dev) if a.fade else None
+    tr, ev = Trainer(net, dev, a.compile, a.fade, black), Trainer(ema, dev)
     g = torch.Generator(device=dev).manual_seed(1000 + step)
     feed, coin = CL.Feeder(lat, a.mb, 1 + step), np.random.default_rng(7 + step)
     put = lambda b: tuple(torch.from_numpy(np.asarray(x)).to(dev, non_blocking=True) for x in b)
@@ -284,6 +303,8 @@ def main():
     p.add_argument("--heads", type=int, default=6)
     p.add_argument("--place", action="store_true", help="tell the model where each picture is seen from")
     p.add_argument("--people", action="store_true", help="also tell it where people and bags are and what they look like")
+    p.add_argument("--light", action="store_true", help="also tell it how brightly each lamp shines")
+    p.add_argument("--fade", type=float, default=0.0, help="share of windows whose past has become too dark or too bright")
     p.add_argument("--drift", type=float, default=0.0, help="share of windows whose past has lost its way, so that it learns to come back")
     p.add_argument("--init", default="", help="a trained model to go on from")
     p.add_argument("--skip", default="full,facing,uniform", help="kinds of coach the three-minute game does not need")
@@ -297,6 +318,7 @@ def main():
     p.add_argument("--compile", action="store_true")
     p.add_argument("--dream", type=int, default=0, help="do not train; let the model dream this many times")
     p.add_argument("--near", action="store_true", help="dream where he is close and in view, instead of anywhere")
+    p.add_argument("--refs", action="store_true", help="recall only the reference views, not its own pictures")
     p.add_argument("--split", default="val")
     p.add_argument("--seconds", type=float, default=10)
     p.add_argument("--denoise", type=int, default=8, help="passes a frame")

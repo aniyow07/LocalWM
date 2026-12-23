@@ -62,8 +62,9 @@ def things(scene, n=0):
     for b in s["bags"]:
         out.append([1, 1, b["x"], b["z"], 0, b["y"], b["y"] + .35, .18] +
                    looks(b["his"], 0, 0, W.BAG_COLOURS[b["colour"]] if b["shape"] < 3 else (.7, .7, .7), 0, 0, b["shape"]))
+    out += [[1, 2, x, level] + [0] * (M.THING - 4) for x, level in zip(W.BAY_X, s["lamps"])]
     if n and len(out) > n:
-        raise ValueError(f"{len(out)} people and bags, more than {n}")
+        raise ValueError(f"{len(out)} people, bags and lamps, more than {n}")
     return np.array(out + [[0] * M.THING] * (max(n, 1) - len(out)), "f4").reshape(-1, M.THING)
 
 
@@ -174,7 +175,8 @@ class Latents:
         seen_from = np.zeros((K, 5), np.float32)
         if rng.random() >= no_memory:
             p = self.pose[c, s + int(rng.integers(F)) if ref is None else ref]
-            fr, vi = choose(self.pose[c, :s], self.vpose[c, :REFS], p)
+            old = 0 if self.drift and rng.random() < .5 else s                  # often only the reference views, as when playing
+            fr, vi = choose(self.pose[c, :old], self.vpose[c, :REFS], p)
             got = [self.lat[c, j] for j in fr] + [self.vlat[c, j] for j in vi]
             views = [self.pose[c, j] for j in fr] + [self.vpose[c, j] for j in vi]
             if rng.random() < .3:                               # sometimes only a few, so that any number works
@@ -227,7 +229,7 @@ def main():
         out = os.path.join(a.ae, f"{split}-things.npz")
         np.savez(out + ".tmp.npz", name=[os.path.basename(d) for d in ds], things=np.stack([np.r_[r, np.zeros((n - len(r), M.THING), "f4")] for r in rows]))
         os.replace(out + ".tmp.npz", out)
-        print(f"{split}: {len(ds)} clips, at most {n} people and bags")
+        print(f"{split}: {len(ds)} clips, at most {n} people, bags and lamps")
 
 
 if __name__ == "__main__":

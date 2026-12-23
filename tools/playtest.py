@@ -66,9 +66,10 @@ def main():
     p.add_argument("--coaches", type=int, default=2)
     p.add_argument("--players", default="script,person,raw,still")
     p.add_argument("--fresh", type=int, default=1, help="new recalled views a picture; the window uses 1")
+    p.add_argument("--refs", action="store_true", help="recall only the reference views")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    net, sim = P.Network(a.model, a.ae), P.Simulator()
+    net, sim = P.Network(a.model, a.ae, own=not a.refs), P.Simulator()
     draw = net.dream.draw
     net.dream.draw = lambda *x, fresh=1, **k: draw(*x, fresh=a.fresh, **k)
     for who in a.players.split(","):
@@ -89,13 +90,13 @@ def main():
                 told = c.told(moved)[0]
                 sigs.append(told[:4])
                 if c.light() == 1:
-                    rows.append((age // P.FPS, AE.db(got, real), AE.db(first, real)))
+                    rows.append((age // P.FPS, AE.db(got, real), AE.db(first, real), got.mean(), real.mean()))
                 vids.append(np.stack((got, real)))
                 age += 1
         rows, v, s = np.array(rows), np.stack(vids, 1), np.abs(np.array(sigs))
         video(os.path.join(a.out, f"{who}.mp4"), list(v), P.FPS)
-        by = {int(k): [round(float(rows[rows[:, 0] == k][:, j].mean()), 1) for j in (1, 2)] for k in np.unique(rows[:, 0])}
-        print(json.dumps({"player": who, "all": round(float(rows[:, 1].mean()), 2), "seconds since the lights came: [network, a still picture]": by,
+        by = {int(k): [round(float(rows[rows[:, 0] == k][:, j].mean()), 1) for j in (1, 2, 3, 4)] for k in np.unique(rows[:, 0])}
+        print(json.dumps({"player": who, "all": round(float(rows[:, 1].mean()), 2), "seconds since the lights came: [network, a still picture, brightness, true brightness]": by,
                           "largest movement a picture (forward, right, turn, tilt)": s.max(0).round(3).tolist()}), flush=True)
 
 

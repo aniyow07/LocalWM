@@ -15,9 +15,10 @@ KEEP = 3                        # every third frame can be recalled later
 
 
 class Dream:
-    def __init__(self, net, steps=8, tau=0.0, recall=M.RECALL):
-        """net: a NextFrame. steps: denoising passes a frame. tau: how noisy the model is told its own past is."""
-        self.net, self.steps, self.n_recall = net, steps, recall
+    def __init__(self, net, steps=8, tau=0.0, recall=M.RECALL, own=True):
+        """net: a NextFrame. steps: denoising passes a frame. tau: how noisy the model is told its own past is.
+        own: recall frames it drew itself too, not only the reference views, which are always right."""
+        self.net, self.steps, self.n_recall, self.own = net, steps, recall, own
         w = net.inp.weight
         self.dev, self.dt = w.device, w.dtype
         R, S, dh = M.RECALL, M.RECALL + M.PAST, net.d // net.heads
@@ -53,7 +54,7 @@ class Dream:
 
     def _recall(self, pose, fresh):
         """Puts the views nearest to this pose into the recalled slots; at most `fresh` new ones a frame."""
-        old = max(0, (self.n - M.PAST + KEEP - 1) // KEEP)                  # frames that have left the window
+        old = max(0, (self.n - M.PAST + KEEP - 1) // KEEP) if self.own else 0                  # frames that have left the window
         poses = np.asarray(self.poses[:old], "f4").reshape(-1, 5)
         fr, vi = CL.choose(poses, self.ref_pose, pose, self.n_recall, gap=max(1, CL.GAP // KEEP))
         want = [("f", j) for j in fr] + [("v", j) for j in vi]

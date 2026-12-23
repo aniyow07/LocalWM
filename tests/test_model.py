@@ -22,7 +22,9 @@ def net(seed=0, maps=M.THREAT):
 def crowd(B, g, n=5):
     e = torch.rand(B, n, M.THING, generator=g)
     e[..., 0], e[..., 1] = 1, (e[..., 1] > .6).float()
+    e[:, 0, 1] = 2
     e[..., 2:5] = (e[..., 2:5] - .5) * torch.tensor([6., 2., 6.])
+    e[:, 0, 3] = .7
     e[..., 5], e[..., 6] = 0, 1 + e[..., 6]
     return e
 
@@ -63,7 +65,7 @@ def test_empty_slots_are_ignored():
     assert not torch.allclose(velocity(n, a), velocity(n, b), atol=1e-3)
 
 
-@pytest.mark.parametrize("maps", [M.THREAT, M.THREAT + M.PLACE, M.THREAT + M.PLACE + M.CROWD])
+@pytest.mark.parametrize("maps", [M.THREAT, M.THREAT + M.PLACE, M.THREAT + M.PLACE + M.CROWD, M.THREAT + M.PLACE + M.CROWD + M.LIGHT])
 def test_playing_gives_what_training_taught(maps):
     """The cached, frame-by-frame network and the long training pass are the same function."""
     n = net(maps=maps)
@@ -120,12 +122,38 @@ def test_the_crowd_map_finds_people_where_the_renderer_does():
     # the nearer of two people wins a cell, whatever their order; empty rows change nothing; many poses at once are the same
     pose = torch.tensor([[3.5, 0.1, math.pi, 0, 1.55], [0, 0, -2.2, 0, 1.55]])
     both = W.Scene(people=[girl, man], bags=[W.Bag(-1.0, 0.0, .2, 3, 0, True)])
-    e = torch.from_numpy(CL.things(both, 9))
+    e = torch.from_numpy(CL.things(both, 15))
     a, b = M.crowd_map(pose, e[None]), torch.stack([M.crowd_map(p, e[[2, 1, 0]]) for p in pose])
     assert torch.allclose(a, b, atol=1e-5)
     mid = M.crowd_map(pose[0], e)[:, 4, 8]
     assert mid[4] > .5 and mid[12] == 1 and mid[19] == 0                          # he is in front of her
     assert a[1, 12 + 7].max() > .1 and a[:, M.CROWD // 2].max() > .1           # she is seen when turned to, and his bag is
+
+
+def test_the_light_map_knows_the_dark_end_of_the_coach():
+    from lastlocal import world as W
+    sc = W.Scene(lamps=[1.0] * 5 + [0.0] * 4)
+    e = torch.from_numpy(CL.things(sc))
+    m = M.light_map(torch.tensor([[-4.0, 0, math.pi, 0, 1.55], [6.0, 0, 0, 0, 1.55]]), e[None])
+    assert m.shape == (2, M.LIGHT, 9, 16) and torch.isfinite(m).all()
+    assert (m[0].mean((1, 2)) > 3 * m[1].mean((1, 2))).all() and (m[0, 3] > .9).all() and (m[1, 3] < .05).all()
+    r = .5 / (.35 + (.9 ** 2 + .57 ** 2) ** 1.5 * .5) * 2                 # straight below a lit pair of lamps, others add a little
+    assert r ** .5 < m[0, 1, 0, 0] < 1.3 * r ** .5
+    assert (M.crowd_map(torch.tensor([-4.0, 0, math.pi, 0, 1.55]), e) == 0).all()
+
+
+def test_a_fading_past_moves_towards_black_and_starts_right():
+    black = torch.full((16, 9, 16), -2.0)
+    tr = T.Trainer(net(), "cpu", fade=1.0, black=black)
+    z = torch.ones(200, T.F, 16, 9, 16)
+    y = tr.faded(z, torch.Generator().manual_seed(0))
+    level = (y.mean((2, 3, 4)) + 2) / 3                                 # 1: right, 0: black
+    assert level[:, -1].min() < .5 and level[:, -1].max() > 1.3 and (level[:, 0] - 1).abs().max() < .7
+    assert (level[:, 0] - 1).abs().mean() < .1 < (level[:, -1] - 1).abs().mean()
+    tr.fade = 0.0
+    assert (tr.faded(z, torch.Generator()) == z).all()
+    tr.fade = .5
+    assert torch.isfinite(tr.loss(window(), torch.Generator().manual_seed(0), True))
 
 
 def test_a_past_that_lost_its_way_leaves_the_truth_alone(tmp_path):

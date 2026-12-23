@@ -37,11 +37,8 @@ def _camera(pose):
     return (x, eye, z), f, r, (r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0])
 
 
-def place_map(pose):
-    """Which spot of the empty coach each cell of a picture looks at, from the camera alone. pose [..., 5]: x, z, yaw, pitch,
-    eye height. -> [..., PLACE, 9, 16]: waves of the point where the ray meets the coach's shell, how near it is, the ray,
-    and where the camera stands. It says nothing about people, bags or doors."""
-    w = 2 * math.pi
+def _shell(pose):
+    """Where the ray of each cell meets the coach's shell. -> camera [..., 3, 9, 16], ray, point, distance [..., 1, 9, 16]"""
     tx = math.tan(FOV / 2)
     sx = ((torch.arange(GW, device=pose.device) + .5) / GW * 2 - 1) * tx
     sy = (1 - (torch.arange(GH, device=pose.device) + .5) / GH * 2) * tx * GH / GW
@@ -53,16 +50,26 @@ def place_map(pose):
     hi, lo = (torch.tensor(v, device=pose.device)[:, None, None] for v in (ROOM, (-ROOM[0], 0.0, -ROOM[2])))
     far = (torch.where(d > 0, hi - at, lo - at) / torch.where(d > 0, d.clamp(min=1e-6), d.clamp(max=-1e-6))).amin(-3, keepdim=True).clamp(.05, 30)
     hit = at + far * d
+    return at, d, hit, far
+
+
+def place_map(pose):
+    """Which spot of the empty coach each cell of a picture looks at, from the camera alone. pose [..., 5]: x, z, yaw, pitch,
+    eye height. -> [..., PLACE, 9, 16]: waves of the point where the ray meets the coach's shell, how near it is, the ray,
+    and where the camera stands. It says nothing about people, bags or doors."""
+    w = 2 * math.pi
+    at, d, hit, far = _shell(pose)
     out = [fn(hit[..., i, :, :] * w / l) for i, ls in enumerate(WAVES) for l in ls for fn in (torch.sin, torch.cos)]
     cam = [torch.sin(at[..., 0, :, :] * w / 36), torch.cos(at[..., 0, :, :] * w / 36), torch.sin(at[..., 0, :, :] * w / 6), torch.cos(at[..., 0, :, :] * w / 6), at[..., 2, :, :] / ROOM[2]]
     return torch.cat((torch.stack(out + cam, -3), d, 1 / (1 + far)), -3)
 
 
-# A row of `things` (clips.things) is one person or bag: there or not, person or bag, x, z, yaw, lowest and highest point, half
+# A row of `things` (clips.things) is one person, bag or lamp: there or not, which of the three, x, z (a lamp: its level), yaw, lowest and highest point, half
 # the width, then what it looks like
 LOOKS = 22                      # man or his, standing, slumped, colour (3), trousers, skin, then which of ten bodies and four bags
 THING = 8 + LOOKS
 CROWD = 2 * (7 + LOOKS)
+LIGHT = 4
 
 
 def crowd_map(pose, things):
@@ -103,6 +110,21 @@ def crowd_map(pose, things):
     return torch.cat(out, -3)
 
 
+def light_map(pose, things):
+    """How brightly the lamps light the shell at each cell, and the air at the camera and 2 metres ahead: render.py's own
+    falloff, without shadows. Then the level of the lamps nearest to the cell. Arguments as crowd_map. -> [..., LIGHT, 9, 16]"""
+    at, d, hit, _ = _shell(pose)
+    t = things.float()[..., None, None]                                                                 # [..., n, THING, 1, 1]
+    on, x, level = t[..., 0, :, :] * (t[..., 1, :, :] == 2), t[..., 2, :, :], t[..., 3, :, :]
+    out = []
+    for p in (hit, at, at + 2 * d):
+        dx, dy, dz = p[..., 0:1, :, :] - x, p[..., 1:2, :, :] - 2.45, p[..., 2:3, :, :]
+        r2 = [dx ** 2 + dy ** 2 + (dz - s * .57) ** 2 for s in (-1, 1)]
+        out.append((on * level * sum(.5 / (.35 + r * r.sqrt() * .5) for r in r2)).sum(-3, keepdim=True).sqrt())
+    near = on * torch.exp(-((hit[..., 0:1, :, :] - x) / .8) ** 2)
+    return torch.cat((*out, (near * level).sum(-3, keepdim=True) / near.sum(-3, keepdim=True).clamp(min=1e-3)), -3)
+
+
 def matters(crowd):
     """How much each cell counts in the loss: people more than the coach, him more than them, and heads most. -> [..., 1, 9, 16]"""
     cover, him, up = crowd[..., 0:1, :, :], crowd[..., 4:5, :, :], crowd[..., 5 + LOOKS:6 + LOOKS, :, :]
@@ -116,6 +138,8 @@ def told_maps(maps, him, pose, things):
         out.append(place_map(pose))
     if maps > THREAT + PLACE:
         out.append(crowd_map(pose, things))
+    if maps > THREAT + PLACE + CROWD:
+        out.append(light_map(pose, things))
     return torch.cat(out, -3) if len(out) > 1 else him
 
 
@@ -176,7 +200,7 @@ class Block(nn.Module):
 
 class NextFrame(nn.Module):
     def __init__(self, d=384, depth=8, heads=6, c=C, maps=THREAT):
-        """maps: channels that come with each picture: the map of where he appears, with PLACE more `place_map`, with CROWD more `crowd_map`."""
+        """maps: channels that come with each picture: the map of where he appears, with PLACE more `place_map`, with CROWD more `crowd_map`, with LIGHT more `light_map`."""
         super().__init__()
         self.d, self.depth, self.heads, self.c, self.maps = d, depth, heads, c, maps
         self.inp = nn.Linear(c + maps, d)

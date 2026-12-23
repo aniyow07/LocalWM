@@ -19,6 +19,6 @@ for try in 1 2 3; do                      # a crash continues from the last save
   [ $code -eq 0 ] || [ $code -eq 124 ] && break
 done
 kill $watcher 2>/dev/null
-dream end; dream end-near --near; dream end-no-recall --recall 0; dream end-12-passes --denoise 12
+dream end; dream end-near --near; dream end-refs --refs; dream end-12-passes --denoise 12
 sync
 [ "$4" = off ] && sudo shutdown -h now
