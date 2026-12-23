@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/c7944ac3-1b95-4d39-a911-df49780c903c
 
 There's a man in a wet white shirt on the train. He only moves when the lights go out. Get off before he gets to you.
 
-I just wanted to train a world model, and this is where it ended up. It's 25M parameters and runs at 15 FPS on my laptop (RTX 5050).
+I just wanted to train a world model, and this is where it ended up. It's 27M parameters and runs at 15 FPS on my laptop (RTX 5050).
 
 ## How it works
 
