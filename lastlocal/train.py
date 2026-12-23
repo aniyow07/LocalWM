@@ -115,10 +115,10 @@ def load(path, dev, dt=None):
     return net.to(dev, dt).eval(), ck
 
 
-def dream(net, ae, lat, c, start, n, steps=8, recall=M.RECALL, given=8, own=True):
+def dream(net, ae, lat, c, start, n, steps=8, recall=M.RECALL, given=8, own=True, tau=0.0):
     """Shows `given` recorded frames of clip c, then lets the model draw n more from the movements alone.
     -> its pictures, the recorded ones as the autoencoder gives them back"""
-    d = Dream(net, steps, recall=recall, own=own)
+    d = Dream(net, steps, recall=recall, own=own, tau=tau)
     d.reset(lat.vlat[c, :CL.REFS], lat.vpose[c, :CL.REFS], seed=c, things=None if lat.things is None else lat.things[c])
     z = []
     for i in range(start, start + given + n):
@@ -185,7 +185,7 @@ def dreams(a, net, ae, lat, dev):
         see = see[:, given + n - 1:] - see[:, given - 1:lat.T - n]
         picks = [(int(c), int(see[c].argmax())) for c in np.argsort(-see.max(1), kind="stable")[:a.dream]]
     for c, s in picks:
-        got, real = dream(net, ae, lat, c, s, n, a.denoise, a.recall, given, not a.refs)
+        got, real = dream(net, ae, lat, c, s, n, a.denoise, a.recall, given, not a.refs, a.tau)
         out.append([AE.db(got[j:j + 15], real[j:j + 15]) for j in range(0, n, 15)])
         still = np.repeat(real[:1], len(real), 0)
         vids.append((got, real))
@@ -201,7 +201,7 @@ def dreams(a, net, ae, lat, dev):
                 face.append((j // 15, got[j, y:y + 32, x:x + 32], real[j, y:y + 32, x:x + 32]))
         print(json.dumps({"clip": str(lat.name[c]), "from": s, "dB, all": round(AE.db(got, real), 2), "dB, each second": [round(x, 1) for x in out[-1]],
                           "a still picture": round(AE.db(still, real), 2)}), flush=True)
-    tag = f"{a.split}-{a.denoise}-{a.recall}" + ("-near" if a.near else "") + ("-refs" if a.refs else "")
+    tag = f"{a.split}-{a.denoise}-{a.recall}" + ("-near" if a.near else "") + ("-refs" if a.refs else "") + (f"-tau{a.tau}" if a.tau else "")
     level = np.array([[[v[j:j + 15].mean() for j in range(0, n, 15)] for v in pair] for pair in vids])
     print(json.dumps({"mean brightness off by, each second": np.abs(level[:, 0] - level[:, 1]).mean(0).round(1).tolist(), "of": round(float(level[:, 1].mean()), 1)}))
     if crowd:
@@ -319,6 +319,7 @@ def main():
     p.add_argument("--dream", type=int, default=0, help="do not train; let the model dream this many times")
     p.add_argument("--near", action="store_true", help="dream where he is close and in view, instead of anywhere")
     p.add_argument("--refs", action="store_true", help="recall only the reference views, not its own pictures")
+    p.add_argument("--tau", type=float, default=0.0, help="noise mixed into its own past while dreaming")
     p.add_argument("--split", default="val")
     p.add_argument("--seconds", type=float, default=10)
     p.add_argument("--denoise", type=int, default=8, help="passes a frame")

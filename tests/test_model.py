@@ -176,6 +176,19 @@ def test_a_past_that_lost_its_way_leaves_the_truth_alone(tmp_path):
         assert torch.isfinite(T.Trainer(net(), "cpu").loss(b, torch.Generator().manual_seed(0), hat))
 
 
+def test_noise_in_the_past_is_told_and_leaves_the_drawn_frame_clean():
+    n, b = net(), window(1)
+    lat, sig, threat, mem, _, _, pose, mem_pose, things = b[:9]
+    def play(tau):
+        d = Dream(n, 2, tau)
+        d.reset(mem[0], mem_pose[0].numpy(), things=things[0])
+        d.show(lat[0, 0], sig[0, 0], threat[0, 0], pose[0, 0].numpy())
+        return d, d.draw(sig[0, 1], threat[0, 1], pose[0, 1].numpy())
+    (a, x), (d, y), (_, y2) = play(0.0), play(.2), play(.2)
+    assert (y == y2).all() and not torch.allclose(x, y)                 # the same again, but not as without noise
+    assert (a.grain == 0).all() and abs(d.grain.std() - 1) < .1 and (d.bank[0] == lat[0, 0]).all()
+
+
 def test_a_long_dream_keeps_the_right_frames():
     n = net()
     d = Dream(n, steps=2)

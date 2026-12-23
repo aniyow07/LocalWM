@@ -121,7 +121,7 @@ class Network:
     """Draws with the trained next-frame model."""
     name = "AI"
 
-    def __init__(self, model, ae, steps=8, own=True):
+    def __init__(self, model, ae, steps=8, own=True, tau=0.2):
         import torch
 
         from . import model as M
@@ -132,7 +132,7 @@ class Network:
         self.torch, self.rend = torch, R.Renderer()
         net, ck = load(os.path.join(model, "model.pt") if os.path.isdir(model) else model, dev, torch.bfloat16 if dev == "cuda" else torch.float32)
         self.ae = AE(os.path.join(ae, "ae.pt") if os.path.isdir(ae) else ae, dev)
-        self.dream, self.name = Dream(net, steps, own=own), f"AI, step {ck['step']}"
+        self.dream, self.name = Dream(net, steps, tau, own=own), f"AI, step {ck['step']}"
         ae, dt = self.ae, net.inp.weight.dtype
         ae.dec.to(dt)
         decode = lambda z: M.to_pic(ae.dec((z * ae.std + ae.mean)[None].to(dt))[0])
@@ -162,13 +162,14 @@ def main():
     p.add_argument("--ae", default="", help="the autoencoder it was trained with")
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--refs", action="store_true", help="recall only the reference views, not the network's own pictures")
+    p.add_argument("--tau", type=float, default=0.2, help="noise mixed into the network's own past, so that it leans less on its mistakes")
     p.add_argument("--seed", type=int, default=0, help="which coach; 0 is a new one each time")
     p.add_argument("--mix", default="ordinary", choices=list(W.MIX))
     p.add_argument("--scale", type=int, default=5)
     p.add_argument("--test", type=float, default=0, help="play by itself for so many seconds and print the frame times")
     a = p.parse_args()
     import pygame as pg
-    artist = Network(a.model, a.ae, a.steps, not a.refs) if a.model else Simulator()
+    artist = Network(a.model, a.ae, a.steps, not a.refs, a.tau) if a.model else Simulator()
     coach, head = Coach(a.seed or int(time.time())), Head()
     pg.init()
     h, w = R.RES

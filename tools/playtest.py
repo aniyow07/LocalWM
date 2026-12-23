@@ -66,10 +66,11 @@ def main():
     p.add_argument("--coaches", type=int, default=2)
     p.add_argument("--players", default="script,person,raw,still")
     p.add_argument("--fresh", type=int, default=1, help="new recalled views a picture; the window uses 1")
+    p.add_argument("--tau", type=float, default=0.2)
     p.add_argument("--refs", action="store_true", help="recall only the reference views")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    net, sim = P.Network(a.model, a.ae, own=not a.refs), P.Simulator()
+    net, sim = P.Network(a.model, a.ae, own=not a.refs, tau=a.tau), P.Simulator()
     draw = net.dream.draw
     net.dream.draw = lambda *x, fresh=1, **k: draw(*x, fresh=a.fresh, **k)
     for who in a.players.split(","):

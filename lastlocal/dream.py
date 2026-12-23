@@ -16,7 +16,8 @@ KEEP = 3                        # every third frame can be recalled later
 
 class Dream:
     def __init__(self, net, steps=8, tau=0.0, recall=M.RECALL, own=True):
-        """net: a NextFrame. steps: denoising passes a frame. tau: how noisy the model is told its own past is.
+        """net: a NextFrame. steps: denoising passes a frame. tau: noise really mixed into every finished frame before it becomes the
+        past, and the model is told so. It then leans less on its own mistakes: 0.2 played better than 0 (tested on drift_test).
         own: recall frames it drew itself too, not only the reference views, which are always right."""
         self.net, self.steps, self.n_recall, self.own = net, steps, recall, own
         w = net.inp.weight
@@ -32,7 +33,8 @@ class Dream:
         self.tau = torch.full((1,), tau, device=self.dev)
         self.zero = torch.zeros(1, device=self.dev)
         self.sid = [torch.full((1,), i, dtype=torch.long, device=self.dev) for i in range(3)]
-        self.gen = torch.Generator(device=self.dev)
+        self.gen, self.grains = torch.Generator(device=self.dev), torch.Generator(device=self.dev)
+        self.grain = z(net.c, M.GH, M.GW, dt=torch.float32)
         self.noise, self.pos, self.mpos = z(net.c, M.GH, M.GW, dt=torch.float32), z(1, dt=torch.float32), z(1, dt=torch.float32)
         self.graph = self.decoder = self.pic = None
         self.reset(None, None)
@@ -47,7 +49,7 @@ class Dream:
         self.ref_pose = np.zeros((0, 5), "f4") if ref_pose is None else np.asarray(ref_pose)
         self.things = torch.zeros(1, M.THING) if things is None else torch.as_tensor(things).float()
         self.mask.zero_(); self.mask[0, -1] = True
-        self.gen.manual_seed(seed)
+        self.gen.manual_seed(seed); self.grains.manual_seed(seed + 1)
 
     def _maps(self, threat, pose):
         return M.told_maps(self.net.maps, torch.as_tensor(threat).float(), torch.as_tensor(np.asarray(pose, "f4")), self.things).to(self.dev, self.dt)
@@ -76,6 +78,7 @@ class Dream:
 
     def _past(self, z):
         """The finished frame's keys and values, as later frames will see them."""
+        z = (1 - self.tau) * z + self.tau * self.grain
         return self.net(z.to(self.dt), self.tau, self.sig, self.threat, self.sid[0], self.pos, self.K, self.V, self.mask)[1:]
 
     def _work(self):
@@ -109,6 +112,8 @@ class Dream:
 
     def _inputs(self, sig, threat, pose, fresh):
         self.sig.copy_(torch.as_tensor(sig)); self.threat.copy_(self._maps(threat, pose))
+        if self.tau:
+            self.grain.normal_(generator=self.grains)
         self._recall(np.asarray(pose), fresh)
 
     @torch.inference_mode()
