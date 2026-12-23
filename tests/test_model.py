@@ -128,6 +128,26 @@ def test_the_crowd_map_finds_people_where_the_renderer_does():
     assert a[1, 12 + 7].max() > .1 and a[:, M.CROWD // 2].max() > .1           # she is seen when turned to, and his bag is
 
 
+def test_a_past_that_lost_its_way_leaves_the_truth_alone(tmp_path):
+    n, L = 60, np.arange(60, dtype="f4")
+    lat = np.broadcast_to(L[None, :, None, None, None], (1, n, 16, 9, 16))
+    np.savez(tmp_path / "a.npz", name=["a"], mix=["ordinary"], lat=lat, sig=np.zeros((1, n, 8), "f4"), threat=np.zeros((1, n, 3, 9, 16), "f2"),
+             pose=np.c_[L, np.zeros((n, 4), "f4")][None], view_lat=np.zeros((1, 8, 16, 9, 16)), view_pose=np.zeros((1, 8, 5), "f4"))
+    d, rng = CL.Latents(tmp_path.as_posix() + "/a.npz"), np.random.default_rng(0)
+    assert all((w[0] == w[9]).all() for w in (d.window(rng) for _ in range(20)))
+    d.drift = 1.0
+    off = []
+    for _ in range(200):
+        w = d.window(rng)
+        assert (w[0][:, 0, 0, 0] == w[6][:, 0]).all() and (np.diff(w[0][:, 0, 0, 0]) == 1).all()
+        off.append(w[9][:, 0, 0, 0] - w[0][:, 0, 0, 0])
+    off = np.array(off)
+    assert abs(off).max() <= 12 and off.min() < -8 and off.max() > 8 and (abs(off[:, -1]) >= 1).mean() > .8
+    b = [torch.from_numpy(np.asarray(x)) for x in d.batch(2, rng)]
+    for hat in (False, True):
+        assert torch.isfinite(T.Trainer(net(), "cpu").loss(b, torch.Generator().manual_seed(0), hat))
+
+
 def test_a_long_dream_keeps_the_right_frames():
     n = net()
     d = Dream(n, steps=2)

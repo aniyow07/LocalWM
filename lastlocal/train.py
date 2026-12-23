@@ -60,7 +60,7 @@ class Trainer:
 
     def run(self, b, t, tau, g, ctx=None):
         """One pass over a batch from clips.Latents. -> velocity and noisy targets, noise"""
-        lat, sig, threat, mem, ok, _, pose, mem_pose, things = b
+        lat, sig, threat, mem, ok, _, pose, mem_pose, things = b[:9]
         n = M.RECALL
         rnd = lambda x: torch.randn(x.shape, device=self.dev, generator=g)
         ex = lambda x: x[:, :, None, None, None]
@@ -78,13 +78,14 @@ class Trainer:
     def loss(self, b, g, hat=False):
         lat, first = b[0], b[5]
         t, tau = levels(lat.shape[:2], self.dev, g)
-        ctx = None
+        ctx = b[9] if len(b) > 9 else lat                               # the past it is shown, which may have lost its way
         if hat:
             t0 = HAT_LO + (1 - HAT_LO) * torch.rand(t.shape, device=self.dev, generator=g)
             with torch.no_grad():
-                v, noisy, _ = self.run(b, t0, tau, g)
-                own = torch.rand(t.shape, device=self.dev, generator=g) < HAT_FRAMES
-                ctx = torch.where(own[:, :, None, None, None], noisy - t0[:, :, None, None, None] * v, lat)
+                v, noisy, _ = self.run(b, t0, tau, g, ctx)
+                true = (ctx == lat).flatten(2).all(-1).all(-1, keepdim=True)
+                own = true & (torch.rand(t.shape, device=self.dev, generator=g) < HAT_FRAMES)
+                ctx = torch.where(own[:, :, None, None, None], noisy - t0[:, :, None, None, None] * v, ctx)
         v, _, eps = self.run(b, t, tau, g, ctx)
         w = 1 + b[2][:, :, :1]                                          # cells he covers count up to twice
         if self.net.maps > M.THREAT + M.PLACE:
@@ -212,6 +213,7 @@ def train(a, dev):
         w, new = sd["inp.weight"], torch.zeros_like(net.inp.weight)
         new[:, :w.shape[1]] = w                                         # what it is newly told starts out changing nothing
         net.load_state_dict({**sd, "inp.weight": new})
+    lat.drift = a.drift
     if a.people:
         lat.seek_him()
         print(f"{len(lat.near)} windows with him close", flush=True)
@@ -282,6 +284,7 @@ def main():
     p.add_argument("--heads", type=int, default=6)
     p.add_argument("--place", action="store_true", help="tell the model where each picture is seen from")
     p.add_argument("--people", action="store_true", help="also tell it where people and bags are and what they look like")
+    p.add_argument("--drift", type=float, default=0.0, help="share of windows whose past has lost its way, so that it learns to come back")
     p.add_argument("--init", default="", help="a trained model to go on from")
     p.add_argument("--skip", default="full,facing,uniform", help="kinds of coach the three-minute game does not need")
     p.add_argument("--only", default="", help="learn a single clip")

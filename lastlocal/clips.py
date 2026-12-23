@@ -129,7 +129,7 @@ class Latents:
                 at = {str(n): i for i, n in enumerate(z["name"])}
                 self.things = z["things"][[at[str(n)] for n in self.name]]
         self.F, self.n, self.T = frames, len(keep), self.lat.shape[1]
-        self.near = np.zeros((0, 2), int)
+        self.near, self.drift = np.zeros((0, 2), int), 0.0
         if self.T < frames:
             raise SystemExit(f"clips of {self.T} frames are shorter than a window")
 
@@ -150,6 +150,13 @@ class Latents:
             if score(self.pose[c, :s], self.pose[c, s + i]).min() < LOOK_NEAR:
                 return s + int(i)
         return None
+
+    def lost(self, s, rng):
+        """Frame numbers for the past of a window at s as a model that is losing its way would have drawn it: from some frame
+        on it runs ahead of the truth or behind it, by up to 12 frames. What it is told, and what it must draw, stay true."""
+        i, by, at = np.arange(self.F), rng.choice((-1, 1)) * rng.uniform(1, 12), int(rng.integers(self.F // 2))
+        off = np.rint(by * np.clip((i - at + 1) / rng.integers(1, self.F // 2), 0, 1)).astype(int)
+        return np.clip(s + i + off, 0, self.T - 1)
 
     def window(self, rng, start=.25, look=.35, no_memory=.1):
         """start: share of windows at the start of a clip, as after a reset. look: share searched for one that looks back."""
@@ -175,7 +182,8 @@ class Latents:
             mem[:len(got)], ok[:len(got)], seen_from[:len(got)] = got, True, views[:len(got)]
         i = slice(s, s + F)
         return self.lat[c, i].astype("f4"), self.sig[c, i], self.threat[c, i].astype("f4"), mem, ok, np.bool_(s == 0), self.pose[c, i], seen_from, \
-            np.zeros((1, M.THING), "f4") if self.things is None else self.things[c]
+            np.zeros((1, M.THING), "f4") if self.things is None else self.things[c], \
+            self.lat[c, self.lost(s, rng) if self.drift and rng.random() < self.drift else i].astype("f4")
 
     def batch(self, n, rng, **kw):
         return tuple(np.stack(x) for x in zip(*[self.window(rng, **kw) for _ in range(n)]))
