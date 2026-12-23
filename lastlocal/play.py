@@ -26,6 +26,27 @@ FPS, FADE, DARK = 15, 0.35, 1.3                 # seconds for the lights to go o
 LIT = (8.0, 12.0)                               # seconds between two failures
 MOUSE = 0.0022                                  # radians for each mouse count
 
+TURN, TILT, EASE = 3.0, 0.75, 0.33              # the head's fastest turn and tilt, radians a second; how much of the way it goes each picture
+UP, DOWN = 0.09, -0.32                          # how far it tilts: the footage hardly ever looks further up or down
+
+
+class Head:
+    """The mouse says where to look and the head follows, as smoothly as in the footage the network learned from. Raw mouse
+    movement jerks, reverses and tilts in ways the network has never seen."""
+
+    def __init__(self):
+        self.yaw = self.pitch = 0.0                                     # how far there is still to go
+
+    def follow(self, turn, look, pitch):
+        """turn, look: radians the mouse asks for in this picture; pitch: how the head is tilted now. -> radians to turn and tilt"""
+        far = TURN / FPS / EASE * 1.5                                   # a wild swipe must not keep turning for seconds
+        self.yaw = max(-far, min(far, self.yaw + turn))
+        self.pitch = max(DOWN - pitch, min(UP - pitch, self.pitch + look))
+        a = max(-TURN / FPS, min(TURN / FPS, self.yaw * EASE))
+        b = max(-TILT / FPS, min(TILT / FPS, self.pitch * EASE))
+        self.yaw -= a; self.pitch -= b
+        return a, b
+
 
 class Coach:
     """The game state: one coach, the player in it, and the lights. Nothing here draws."""
@@ -147,7 +168,7 @@ def main():
     a = p.parse_args()
     import pygame as pg
     artist = Network(a.model, a.ae, a.steps) if a.model else Simulator()
-    coach = Coach(a.seed or int(time.time()))
+    coach, head = Coach(a.seed or int(time.time())), Head()
     pg.init()
     h, w = R.RES
     win = pg.display.set_mode((w * a.scale, h * a.scale), pg.RESIZABLE)
@@ -183,7 +204,7 @@ def main():
             fwd, right = (k[pg.K_w] or k[pg.K_UP]) - (k[pg.K_s] or k[pg.K_DOWN]), k[pg.K_d] - k[pg.K_a]
             mx, my = (mx, my) if held else (0, 0)
         t0 = time.perf_counter()
-        moved = coach.step(fwd, right, mx * MOUSE, -my * MOUSE)
+        moved = coach.step(fwd, right, *head.follow(mx * MOUSE, -my * MOUSE, coach.body.pitch))
         pic = artist.frame(coach, moved)
         ms.append((time.perf_counter() - t0) * 1000)
         light = coach.light()

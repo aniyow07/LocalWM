@@ -1,6 +1,7 @@
 import numpy as np
 
 from lastlocal import driver as D
+from lastlocal import play as P
 from lastlocal import world as W
 from lastlocal.play import FPS, Coach
 
@@ -36,3 +37,17 @@ def test_lights_fail_on_request():
     for _ in range(3 * FPS):
         c.step(0, 0, 0.0, 0.0); seen.append(c.light())
     assert min(seen) == 0 and seen[-1] == 1 and c.cuts == 1
+
+
+def test_the_head_follows_the_mouse_within_what_the_footage_shows():
+    h, yaw, pitch, last = P.Head(), 0.0, 0.0, 0.0
+    for i in range(60):                                                 # one quick flick of 0.5 radians and a pull upwards
+        a, b = h.follow(.25 if i < 2 else 0.0, .3 if i < 4 else 0.0, pitch)
+        yaw += a; pitch += b
+        assert abs(a) <= P.TURN / P.FPS + 1e-9 and abs(b) <= P.TILT / P.FPS + 1e-9
+    assert abs(yaw - .5) < 1e-3 and abs(pitch - P.UP) < 1e-3            # it gets there, and no further up than the footage
+    for i in range(100):
+        a, b = h.follow(5.0, -1.0, pitch); pitch += b
+    assert abs(pitch - P.DOWN) < 1e-3
+    left = sum(h.follow(0, 0, pitch)[0] for _ in range(100))
+    assert left < 1.0                                                   # a wild swipe soon ends
