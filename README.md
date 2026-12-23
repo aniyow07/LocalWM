@@ -10,8 +10,16 @@ the player's movement. So far: the simulator that makes the training footage, an
     python -m lastlocal.autoencoder encode --data data_v2 --out runs/ae
     python -m lastlocal.train --data runs/ae --out runs/wm --compile       # the network that draws the next picture
     python -m lastlocal.train --data runs/ae --out runs/wm --dream 12      # let it draw 10 seconds on its own
-    python -m lastlocal.play                                               # walk through the coach (or double-click play.bat)
+    python -m lastlocal.play                                               # the three-minute round (or double-click play.bat)
+    python -m lastlocal.play --free                                        # walk through the coach, no rules
     python -m pytest -q tests
+
+## The round
+
+He moves only when the lights fail. If you were looking at him just before, he stays where he is, but only twice in a row; otherwise he comes
+nearer, and if he was already beside you, he takes you. The fans slow and the light sinks before every failure that counts. When the display
+names a doorway, stand in it and he goes back. At the last stop the open doors are behind him. The rules and all their numbers are in
+`lastlocal/game.py`; the network only draws.
 
 Training also needs `pip install lpips torchvision`. Only trainable on an NVIDIA card in reasonable time.
 

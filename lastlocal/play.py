@@ -1,15 +1,18 @@
-"""Walk through the coach.
+"""Play Last Local.
 
   python -m lastlocal.play                                          # the simulator draws: the 3D coach the footage was made in
   python -m lastlocal.play --model runs/wm --ae runs/ae             # the network draws every picture
+  python -m lastlocal.play --free                                   # no rules: walk about for as long as you like
 
-WASD to walk, the mouse to look, F fails the lights now, M turns the sound off and on, F1 shows numbers, Esc gives the mouse back and then quits.
+WASD to walk, the mouse to look, R starts again, M turns the sound off and on, F1 shows numbers, Esc gives the mouse back and then
+quits. With --free, F fails the lights now. The rules of the round are in game.py.
 
 Plain code moves the player, decides what changes in the dark, draws the fades and makes the sounds. The network only draws lit pictures. After
 each failure of the lights it starts afresh from the first picture and eight reference views of the changed coach, which the
 simulator still draws; the network that is meant to draw them is not trained yet.
 """
 import argparse
+import copy
 import math
 import os
 import time
@@ -56,6 +59,7 @@ class Coach:
         self.body = D.Body(float(self.rng.uniform(-W.END_X + .5, W.END_X - .5)))
         self.scene = W.new_scene(self.rng, self.body.x, mix, True)
         self.fan, self.t = 0.0, float(self.rng.uniform(0, 500))
+        self.fade, self.dark, self.eye = FADE, DARK, R.EYE
         self.clear_player()
         self.lit, self.phase, self.cuts = self.rng.uniform(*LIT), 0.0, 0
         self.changed, self.new = True, True                             # a new coach to draw
@@ -73,8 +77,32 @@ class Coach:
     def light(self):
         """1 lit, 0 dark"""
         p = self.phase - self.lit
-        up = 1 - p / FADE if p < FADE + DARK / 2 else (p - FADE - DARK) / FADE
+        up = 1 - p / self.fade if p < self.fade + self.dark / 2 else (p - self.fade - self.dark) / self.fade
         return max(0.0, min(1.0, 1.0 if p < 0 else up))
+
+    def blow(self):
+        """How fast the fans turn, 1 as usual."""
+        return 1.0
+
+    def glow(self):
+        """How bright the lit picture is shown, on top of `light`."""
+        return 1.0
+
+    def mood(self):
+        """What the sounds need to know besides the light and the places."""
+        m = self.scene.man()
+        return {"cut": "hard",                                          # how the lights fail: hard, soft (a blink) or none
+                "speed": 1.0, "quiet": 0.0,                             # of the train; 1: everything but him falls silent
+                "drip": (m.x, m.z) if m else None, "pause": (.7, 1.9),  # where water drips, and seconds between two drops
+                "breath": None, "walks": False}                         # a breath that is not his; whether he walks just now
+
+    def change(self):
+        """The middle of the dark. -> the coach as it will be when the lights return"""
+        return W.after_dark(self.rng, self.scene, self.body.x)
+
+    def lit_again(self):
+        """The lights are fully back: when do they fail next?"""
+        self.phase, self.lit = 0.0, self.rng.uniform(*LIT)
 
     def step(self, fwd, right, turn, look):
         """One picture's worth of time. turn, look: radians. -> what really moved, as the network is told"""
@@ -82,20 +110,30 @@ class Coach:
         before = self.phase
         for _ in range(n):
             moved += self.body.step(self.scene, fwd, right, turn / n, look / n, frozen=self.light() == 0)
-            self.fan += self.scene.fan_speed / D.TICKS; self.t += 1 / D.TICKS; self.phase += 1 / D.TICKS
-        mid = self.lit + FADE + DARK / 2
+            self.fan += self.scene.fan_speed * self.blow() / D.TICKS; self.t += 1 / D.TICKS; self.phase += 1 / D.TICKS
+        mid = self.lit + self.fade + self.dark / 2
         if before < mid <= self.phase:                                  # the middle of the dark: now things change
-            self.scene = W.after_dark(self.rng, self.scene, self.body.x)
+            self.scene = self.change()
             self.clear_player()
             self.body.vx = self.body.vz = 0.0
             self.changed, self.cuts = True, self.cuts + 1
-        if self.phase >= self.lit + 2 * FADE + DARK:
-            self.phase, self.lit = 0.0, self.rng.uniform(*LIT)
+        if self.phase >= self.lit + 2 * self.fade + self.dark:
+            self.lit_again()
         return moved
+
+    def ready(self):
+        """After the end: may a key start again, and does it start by itself?"""
+        return False, False
+
+    def display(self):
+        """What the station display says, or None."""
+
+    def whisper(self):
+        """-> words close to your ear and what they mean, or None"""
 
     def pose(self):
         b = self.body
-        return np.array((b.x, b.z, b.yaw, b.pitch, R.EYE), "f4")
+        return np.array((b.x, b.z, b.yaw, b.pitch, self.eye), "f4")
 
     def told(self, moved):
         """The network's inputs for this picture."""
@@ -114,7 +152,7 @@ class Simulator:
         if c.changed:
             self.rend.scene(c.scene, c.cuts)
         b = c.body
-        return self.rend.draw(b.x, b.z, b.yaw, b.pitch, c.fan, c.t, R.EYE)[0]
+        return self.rend.draw(b.x, b.z, b.yaw, b.pitch, c.fan, c.t, c.eye)[0]
 
 
 class Network:
@@ -133,6 +171,7 @@ class Network:
         net, ck = load(os.path.join(model, "model.pt") if os.path.isdir(model) else model, dev, torch.bfloat16 if dev == "cuda" else torch.float32)
         self.ae = AE(os.path.join(ae, "ae.pt") if os.path.isdir(ae) else ae, dev)
         self.dream, self.name = Dream(net, steps, tau, own=own), f"AI, step {ck['step']}"
+        self.known = self.refs = None                                   # the coach in the reference views, and those views
         ae, dt = self.ae, net.inp.weight.dtype
         ae.dec.to(dt)
         decode = lambda z: M.to_pic(ae.dec((z * ae.std + ae.mean)[None].to(dt))[0])
@@ -144,12 +183,15 @@ class Network:
     def frame(self, c, moved):
         sig, threat = c.told(moved)
         if c.changed:
-            self.rend.scene(c.scene, c.cuts)
-            b = c.body
-            pics = [self.rend.draw(x, z, y, 0.0, c.fan, c.t, R.EYE)[0] for x, z, y in REF]
-            first = self.rend.draw(b.x, b.z, b.yaw, b.pitch, c.fan, c.t, R.EYE)[0]
+            b, same = c.body, c.scene == self.known                     # after a blink the reference views still hold, which saves most of the time
+            if not same:
+                self.rend.scene(c.scene, c.cuts)
+            pics = [] if same else [self.rend.draw(x, z, y, 0.0, c.fan, c.t, R.EYE)[0] for x, z, y in REF]
+            first = self.rend.draw(b.x, b.z, b.yaw, b.pitch, c.fan, c.t, c.eye)[0]
             lat = self.ae.encode(np.stack(pics + [first]))
-            self.dream.reset(lat[:-1], np.array([(x, z, y, 0.0, R.EYE) for x, z, y in REF], "f4"), seed=c.cuts, things=CL.things(c.scene))
+            if not same:
+                self.known, self.refs = copy.deepcopy(c.scene), lat[:-1]
+            self.dream.reset(self.refs, np.array([(x, z, y, 0.0, R.EYE) for x, z, y in REF], "f4"), seed=c.cuts, things=CL.things(c.scene))
             self.dream.show(lat[-1], sig, threat, c.pose())
             return first
         self.dream.draw(sig, threat, c.pose(), fresh=1)
@@ -164,6 +206,7 @@ def main():
     p.add_argument("--refs", action="store_true", help="recall only the reference views, not the network's own pictures")
     p.add_argument("--tau", type=float, default=0.2, help="noise mixed into the network's own past, so that it leans less on its mistakes")
     p.add_argument("--seed", type=int, default=0, help="which coach; 0 is a new one each time")
+    p.add_argument("--free", action="store_true", help="no rules and no end: walk about")
     p.add_argument("--mix", default="ordinary", choices=list(W.MIX))
     p.add_argument("--scale", type=int, default=5)
     p.add_argument("--mute", action="store_true", help="no sound")
@@ -171,7 +214,12 @@ def main():
     a = p.parse_args()
     import pygame as pg
     artist = Network(a.model, a.ae, a.steps, not a.refs, a.tau) if a.model else Simulator()
-    coach, head = Coach(a.seed or int(time.time())), Head()
+    seed = a.seed or int(time.time())
+    if a.free or a.test:
+        begin = lambda n, again=False: Coach(n, a.mix)
+    else:
+        from .game import Round as begin
+    coach, head = begin(seed), Head()
     pg.init()
     h, w = R.RES
     win = pg.display.set_mode((w * a.scale, h * a.scale), pg.RESIZABLE)
@@ -179,7 +227,8 @@ def main():
     font, numbers, held = pg.font.Font(None, 26), bool(a.test), not a.test
     pg.event.set_grab(held); pg.mouse.set_visible(not held); pg.mouse.set_relative_mode(held) if hasattr(pg.mouse, "set_relative_mode") else None
     pg.mouse.get_rel()
-    speaker = None
+    from .game import Words
+    words, speaker = Words(pg), None
     if not (a.test or a.mute):
         try:
             from .sound import Speaker
@@ -188,6 +237,8 @@ def main():
             print(f"no sound: {e}")
     due, ms, start = time.perf_counter(), [], time.perf_counter()
     while True:
+        may, must = coach.ready()
+        restart = (True, True) if must else None                        # (start again, after a loss)
         for e in pg.event.get():
             if e.type == pg.QUIT:
                 return
@@ -199,13 +250,20 @@ def main():
                 held = True
             elif e.type == pg.KEYDOWN and e.key == pg.K_F1:
                 numbers = not numbers
-            elif e.type == pg.KEYDOWN and e.key == pg.K_f:
+            elif e.type == pg.KEYDOWN and e.key == pg.K_f and a.free:
                 coach.fail()
+            elif e.type == pg.KEYDOWN and (e.key == pg.K_r or may and e.key in (pg.K_SPACE, pg.K_RETURN)):
+                restart = True, may and coach.over == "lost"
             elif e.type == pg.KEYDOWN and e.key == pg.K_m and speaker:
                 speaker.on = not speaker.on
             else:
                 continue
             pg.event.set_grab(held); pg.mouse.set_visible(not held)
+        if restart:
+            seed += 1
+            coach, head = begin(seed, restart[1]), Head()
+            if speaker:
+                speaker.again()
         k, (mx, my) = pg.key.get_pressed(), pg.mouse.get_rel()
         if a.test:                                                      # walks and looks about without anybody there
             t = time.perf_counter() - start
@@ -221,15 +279,16 @@ def main():
         ms.append((time.perf_counter() - t0) * 1000)
         if speaker:
             speaker.picture(coach, moved, 1 / FPS)
-        light = coach.light()
+        light = coach.light() ** 2 * coach.glow()
         if light < 1:
-            pic = (pic * light ** 2).astype(np.uint8)
+            pic = (pic * light).astype(np.uint8)
         s = pg.image.frombuffer(np.ascontiguousarray(pic).tobytes(), (w, h), "RGB")
         W_, H_ = win.get_size()
         f = min(W_ / w, H_ / h)
         size = int(w * f), int(h * f)
         win.fill((0, 0, 0))
         win.blit(pg.transform.smoothscale(s, size), ((W_ - size[0]) // 2, (H_ - size[1]) // 2))
+        words.draw(win, coach)
         if numbers:
             win.blit(font.render(f"{artist.name}   {np.mean(ms[-30:]):.0f} ms a picture   cut {coach.cuts}", True, (170, 180, 190)), (10, 8))
         pg.display.flip()

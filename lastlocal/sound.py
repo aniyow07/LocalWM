@@ -283,33 +283,46 @@ class Director:
     """Decides from the game state what is heard. `picture` once a picture -> loudness of each loop, [(sound, left, right)]"""
 
     def __init__(self, seed=0):
-        self.rng, self.walked, self.wait, self.lit, self.power = np.random.default_rng(seed), 0.0, 1.0, True, 1.0
+        self.rng, self.walked, self.wait, self.lamps, self.power = np.random.default_rng(seed), 0.0, 1.0, "rising", 1.0
         self.fear, self.hush, self.beat, self.air, self.metal = 0.0, 0.0, 0.0, 1.0, float(self.rng.uniform(4, 9))
         self.swells, self.knocks = True, False                          # whether the next failure is announced; whether something knocks
+        self.black, self.pace, self.quiet, self.foot = 0.0, 1.0, 0.0, 0.0
 
     def picture(self, coach, moved, seconds):
-        light, play, rng = coach.light(), [], self.rng
-        late = coach.phase - coach.lit > .8                             # past the middle of the dark
-        man = coach.scene.man()
+        light, play, rng, mood = coach.light(), [], self.rng, coach.mood()
+        man, cut = coach.scene.man(), mood["cut"]
         far = math.hypot(man.x - coach.body.x, man.z - coach.body.z) if man else 99.0
         ears = heard(coach, man.x, man.z) if man else (0.0, 0.0)
         near = max(0.0, min(1.0, (FAR - far) / (FAR - CLOSE)))
         left = coach.lit - coach.phase
-        if self.swells and self.lit and 0 < left <= RISE:
+        if self.swells and self.lamps == "on" and cut == "hard" and 0 < left <= RISE:
             self.swells = False
             if left > RISE - .3:                                        # too late, and it would not end with the light
                 play.append(("swell", .4, .4))
-        if self.lit and light < 1 and not late:
-            play += [("fail", .3, .3), ("boom", .5, .5)]; self.lit, self.knocks = False, rng.random() < .5
-        elif not self.lit and light > 0 and late:
-            play.append(("back", .35, .35)); self.lit, self.swells = True, rng.random() < .65
-            if near > .6:
-                play.append(("sting", .75, .75))
-                self.fear = 1.0
-        elif self.knocks and coach.phase - coach.lit > .75:
-            v = float(rng.uniform(.25, .6))
-            play.append(("knock", v, .85 - v)); self.knocks = False
-        self.power += (light - self.power) * min(1, seconds * 3)        # the fans run down, and up again
+        # the lamps: on, failing, black, rising, on
+        if self.lamps == "on" and light < 1:
+            self.lamps, self.black, self.knocks = "failing", 0.0, cut == "hard" and rng.random() < .5
+            if cut == "hard":
+                play += [("fail", .3, .3), ("boom", .5, .5)]
+            elif cut == "soft":
+                play.append(("fail", .15, .15))
+        elif self.lamps in ("failing", "black"):
+            self.lamps, self.black = "black" if light == 0 else self.lamps, self.black + seconds
+            if self.lamps == "black" and light > 0:
+                self.lamps, self.swells = "rising", rng.random() < .65
+                if cut != "none":
+                    play.append(("back", .35, .35) if cut == "hard" else ("back", .15, .15))
+                if near > .6 and cut == "hard":
+                    play.append(("sting", .75, .75))
+                    self.fear = 1.0
+            elif self.knocks and self.black > .75:
+                v = float(rng.uniform(.25, .6))
+                play.append(("knock", v, .85 - v)); self.knocks = False
+        elif light == 1:
+            self.lamps = "on"
+        self.pace += (mood["speed"] - self.pace) * min(1, seconds * 1.2)
+        self.quiet += (mood["quiet"] - self.quiet) * min(1, seconds * 1.5)
+        self.power += (light * coach.blow() - self.power) * min(1, seconds * 3)        # the fans run down, and up again
         self.fear += (near - self.fear) * min(1, seconds * (1.2 if near > self.fear else .35))       # comes quickly, goes slowly
         self.hush += ((light < .5) - self.hush) * min(1, seconds * (9 if light < .5 else 1.5))
         self.walked += math.hypot(moved[0], moved[1])
@@ -318,12 +331,17 @@ class Director:
             v = float(rng.uniform(.14, .22))
             play.append(("step", v, v))
         self.wait -= seconds; self.beat -= seconds; self.air -= seconds; self.metal -= seconds
-        if man and self.wait <= 0:
-            self.wait = float(rng.uniform(.7, 1.9))
-            play.append(("drip", *(min(1.0, .5 * v) for v in ears)))
-        if man and self.air <= 0 and far < 3.5:
+        if mood["drip"] and self.wait <= 0:
+            self.wait = float(rng.uniform(*mood["pause"]))
+            play.append(("drip", *(min(1.0, .5 * v) for v in heard(coach, *mood["drip"]))))
+        who = heard(coach, *mood["breath"]) if mood["breath"] else ears if far < 3.5 else None
+        if who and self.air <= 0:
             self.air = float(rng.uniform(3.2, 5.0))
-            play.append(("breath", *(min(1.0, .6 * v) for v in ears)))
+            play.append(("breath", *(min(1.0, .6 * v) for v in who)))
+        self.foot -= seconds
+        if mood["walks"] and self.foot <= 0:                            # in the dark, from where he was to where he will be
+            self.foot = .3
+            play.append(("step", *(min(1.0, .25 + .8 * v) for v in ears)))
         if self.beat <= 0 and self.fear > .4:
             self.beat = 1.15 - .5 * self.fear
             play.append(("heart", *[.38 * self.fear * (1 - .6 * self.hush)] * 2))
@@ -331,9 +349,11 @@ class Director:
             self.metal = float(rng.uniform(9, 22))
             v = float(rng.uniform(.05, .35))
             play.append(("groan", v, .4 - v))
-        away = 1 - .75 * self.hush
-        return {"rain": LOUD["rain"] * away, "train": LOUD["train"] * away, "fans": LOUD["fans"] * self.power, "lamps": LOUD["lamps"] * light,
-                "drone": LOUD["drone"] * (.16 + .84 * self.fear) * (1 - .5 * self.hush), "strings": LOUD["strings"] * self.fear ** 2 * (1 - self.hush)}, play
+        still = 1 - self.quiet
+        away = (1 - .75 * self.hush) * still
+        return {"rain": LOUD["rain"] * away, "train": LOUD["train"] * away * self.pace, "fans": LOUD["fans"] * self.power * still,
+                "lamps": LOUD["lamps"] * light * (.2 + .8 * coach.blow()) * still, "drone": LOUD["drone"] * (.16 + .84 * self.fear) * (1 - .5 * self.hush) * still,
+                "strings": LOUD["strings"] * self.fear ** 2 * (1 - self.hush) * still}, play
 
 
 class Speaker:
@@ -351,6 +371,10 @@ class Speaker:
             self.loops[k].play(pg.sndarray.make_sound(x), loops=-1, fade_ms=1500)
             self.loops[k].set_volume(0)
         self.pg, self.rising = pg, None
+
+    def again(self):
+        """A new round."""
+        self.director = Director(int(self.rng.integers(1 << 30)))
 
     def picture(self, coach, moved, seconds):
         loops, play = self.director.picture(coach, moved, seconds)
