@@ -35,8 +35,7 @@ def load(d):
 
 
 def clips(root, split):
-    p = os.path.join(root, split)
-    return sorted(os.path.join(p, d) for d in os.listdir(p) if os.path.exists(os.path.join(p, d, "clip.npz"))) if os.path.isdir(p) else []
+    return REC.folders(root, split) if os.path.isdir(os.path.join(root, split)) else []
 
 
 def changes(a, b):
@@ -97,7 +96,7 @@ def report(root):
         if not ds:
             continue
         n = man = stand = close = seen = shown = moving = white = 0
-        mix, doing, bright, moves = collections.Counter(), collections.Counter(), [], []
+        mix, doing, moves = collections.Counter(), collections.Counter(), []
         for d in ds:
             c = load(d)
             T, sc = len(c["pose"]), c["scene"]

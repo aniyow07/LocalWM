@@ -1,8 +1,7 @@
 """The networks.
 
-Encoder    turns a picture [B, 3, 144, 256] into a latent [B, 16, 9, 16]. Only used to prepare the training data
+Encoder    turns a picture [B, 3, 144, 256] into a latent [B, 16, 9, 16]. Prepares the training data and, in play, the views after a cut
 NextFrame  draws the next frame's latent from cached past frames, recalled frames, and this frame's signals
-Reset      draws a latent straight from the game state (used in the dark)
 Decoder    turns a latent [B, 16, 9, 16] into a picture [B, 3, 144, 256]
 
 Pictures in the networks are square roots of brightness, from -1 to 1 (`to_net`, `to_pic`), so that errors in the dark
@@ -246,22 +245,6 @@ class NextFrame(nn.Module):
             ks.append(k); vs.append(v)
         s, b = self.ada(cond).chunk(2, -1)
         return self.out(_norm(x) * (1 + s) + b).T.view(self.c, GH, GW), torch.stack(ks), torch.stack(vs)
-
-
-class Reset(nn.Module):
-    """State tokens and a camera ray for each grid cell in, latent out, in one pass."""
-
-    def __init__(self, d=320, depth=6, heads=5, tokens=70, width=32):
-        super().__init__()
-        self.st, self.ray = nn.Linear(width, d), nn.Linear(6, d)
-        self.kind = nn.Parameter(torch.randn(tokens, d) * 0.02)
-        lay = nn.TransformerEncoderLayer(d, heads, 4 * d, 0.0, "gelu", batch_first=True, norm_first=True)
-        self.net = nn.TransformerEncoder(lay, depth, enable_nested_tensor=False)
-        self.out = nn.Linear(d, C)
-
-    def forward(self, state, rays):
-        x = torch.cat((self.ray(rays), self.st(state) + self.kind), 1)
-        return self.out(self.net(x)[:, :N]).transpose(1, 2).reshape(-1, C, GH, GW)
 
 
 class Res(nn.Module):

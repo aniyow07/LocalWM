@@ -118,7 +118,7 @@ def scores(ae, pics, kinds):
 
 def held_out(root, split, n):
     """n pictures with their kinds, spread over a split's clips."""
-    dirs = CL.folders(root, split)
+    dirs = REC.folders(root, split)
     dirs = [dirs[i] for i in np.linspace(0, len(dirs) - 1, min(len(dirs), 30)).astype(int)]
     with ThreadPoolExecutor(4) as ex:
         got = list(ex.map(CL.stills, dirs))
@@ -172,7 +172,7 @@ def train(a, dev):
     if a.lpips:
         import lpips
         perc = lpips.LPIPS(net="vgg", verbose=False).to(dev).eval().requires_grad_(False)
-    dirs = [d for d in CL.folders(a.data, "train") if not a.only or os.path.basename(d) == a.only]
+    dirs = [d for d in REC.folders(a.data, "train") if not a.only or os.path.basename(d) == a.only]
     src = CL.Pictures(dirs, a.batch, a.threads, a.pool, seed=step)
     vp, vk = CL.stills(dirs[0]) if a.only else held_out(a.data, "val", 120)
     if a.only:
@@ -251,7 +251,7 @@ def encode(a, dev):
                 mix = json.load(f)["mix"]
             return d, mix, c, REC.read_video(os.path.join(d, "frames.mkv")), REC.read_video(os.path.join(d, "views.mkv"))
 
-        dirs, t0 = [d for d in CL.folders(a.data, split) if not a.only or os.path.basename(d) == a.only], time.time()
+        dirs, t0 = [d for d in REC.folders(a.data, split) if not a.only or os.path.basename(d) == a.only], time.time()
         with ThreadPoolExecutor(4) as ex:
             for i in range(0, len(dirs), 8):                            # a few at a time: raw clips are large
                 for d, mix, c, pics, views in ex.map(read, dirs[i:i + 8]):
@@ -277,7 +277,7 @@ def test(a, dev):
     s, got = scores(ae, pics, kinds)
     bad = {k: s[k] for k, v in TARGET.items() if k in s and s[k] < v}
     print(json.dumps({"split": a.split, "step": ae.step, "db": s, "below target": bad}))
-    face = [(i, y, x) for i, y, x in heads(kinds, np.random.default_rng(1))]
+    face = heads(kinds, np.random.default_rng(1))
     face = [face[j] for j in np.linspace(0, len(face) - 1, 24).astype(int)]
     big = [np.concatenate((pics[i, y:y + 48, x:x + 48], got[i, y:y + 48, x:x + 48]), 1).repeat(4, 0).repeat(4, 1) for i, y, x in face]
     Image.fromarray(np.concatenate([np.concatenate(big[k::4], 0) for k in range(4)], 1)).save(os.path.join(a.out, "heads.png"))

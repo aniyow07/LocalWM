@@ -223,7 +223,7 @@ def breath(rng):
     return _hall(rng, x, .8, .2, 3000)
 
 
-def heart(rng):
+def heart():
     x = np.zeros(int(.6 * RATE))
     for at, f, loud in ((0, 58, 1.0), (.2, 48, .7)):
         t = _t(.3); i = int(at * RATE)
@@ -266,7 +266,7 @@ def make(seed=7):
     return {k: wave(f(rng)) for k, f in loops.items()}, {
         "fail": [wave(fail(rng))], "back": [wave(back(rng))], "step": [wave(step(rng)) for _ in range(5)], "drip": [wave(drip(rng)) for _ in range(5)],
         "swell": [wave(swell(rng))], "boom": [wave(boom(rng))], "sting": [wave(sting(rng)) for _ in range(2)], "groan": [wave(groan(rng)) for _ in range(5)],
-        "knock": [wave(knock(rng)) for _ in range(3)], "breath": [wave(breath(rng)) for _ in range(3)], "heart": [wave(heart(rng))]}
+        "knock": [wave(knock(rng)) for _ in range(3)], "breath": [wave(breath(rng)) for _ in range(3)], "heart": [wave(heart())]}
 
 
 def heard(coach, x, z):

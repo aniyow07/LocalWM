@@ -27,11 +27,6 @@ LOOK_TURN, LOOK_NEAR = 0.15, 1.2            # a frame looks back if it turned th
 REFS = 8                                    # the first views of a clip are the fixed reference views
 
 
-def folders(root, split):
-    p = os.path.join(root, split)
-    return sorted(os.path.join(p, d) for d in os.listdir(p) if os.path.exists(os.path.join(p, d, "clip.npz")))
-
-
 def score(poses, p):
     """Distance of the views at poses [n, 5] (x, z, yaw, pitch, eye) from the view p."""
     dy = np.abs((poses[:, 2] - p[2] + math.pi) % (2 * math.pi) - math.pi)
@@ -220,7 +215,7 @@ def main():
     p.add_argument("--splits", default="train,val,test")
     a = p.parse_args()
     for split in a.splits.split(","):
-        ds = folders(a.data, split)
+        ds = REC.folders(a.data, split)
         rows = []
         for d in ds:
             with open(os.path.join(d, "scene.json")) as f:

@@ -40,7 +40,7 @@ def test_lights_fail_on_request():
 
 
 def test_the_head_follows_the_mouse_within_what_the_footage_shows():
-    h, yaw, pitch, last = P.Head(), 0.0, 0.0, 0.0
+    h, yaw, pitch = P.Head(), 0.0, 0.0
     for i in range(60):                                                 # one quick flick of 0.5 radians and a pull upwards
         a, b = h.follow(.25 if i < 2 else 0.0, .3 if i < 4 else 0.0, pitch)
         yaw += a; pitch += b

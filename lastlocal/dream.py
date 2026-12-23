@@ -118,7 +118,7 @@ class Dream:
 
     @torch.inference_mode()
     def show(self, z, sig, threat, pose):
-        """A frame that is already known: recorded, or drawn by the reset network."""
+        """A frame that is already known: recorded, or drawn by the 3D coach."""
         self._inputs(sig, threat, pose, M.RECALL)
         z = torch.as_tensor(z).to(self.dev).float()
         self._turn()

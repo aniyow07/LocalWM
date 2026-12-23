@@ -20,7 +20,6 @@ from lastlocal import autoencoder as AE     # noqa: E402
 from lastlocal import model as M            # noqa: E402
 from lastlocal import play as P             # noqa: E402
 from lastlocal import render as R           # noqa: E402
-from lastlocal import world as W            # noqa: E402
 
 PEOPLE = [R.K["man"], R.K["passenger"], R.K["lookalike"]]
 

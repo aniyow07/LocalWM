@@ -173,7 +173,7 @@ def his_head(lat, c, i):
     return (int(y) - 16, int(x) - 16) if 16 <= y <= 128 and 16 <= x <= 240 else None
 
 
-def dreams(a, net, ae, lat, dev):
+def dreams(a, net, ae, lat):
     """Several dreams with their scores: dB against the recording, for each second."""
     rng, out, vids = np.random.default_rng(5), [], []
     given = 8
@@ -333,7 +333,7 @@ def main():
     lat = CL.Latents(os.path.join(a.data, f"{a.split}.npz"), "" if a.only else a.skip, F, a.only, a.first, a.length)
     if not a.only:
         print(json.dumps({"response": response(copy.deepcopy(net), lat, dev)}), flush=True)
-    dreams(a, net, AE.AE(os.path.join(a.data, "ae.pt"), dev), lat, dev)
+    dreams(a, net, AE.AE(os.path.join(a.data, "ae.pt"), dev), lat)
 
 
 if __name__ == "__main__":

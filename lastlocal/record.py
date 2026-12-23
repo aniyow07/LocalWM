@@ -64,6 +64,12 @@ class Video:
         finish(self.tmp, self.path)
 
 
+def folders(root, split):
+    """The finished clips of one split."""
+    p = os.path.join(root, split)
+    return sorted(os.path.join(p, d) for d in os.listdir(p) if os.path.exists(os.path.join(p, d, "clip.npz")))
+
+
 def read_video(path):
     """-> uint8 [T, 144, 256, 3]"""
     h, w = R.RES
@@ -89,9 +95,8 @@ def simulate(seed, seconds=SECONDS):
             for _ in range(int(rng.uniform(.8, 1.8) * D.TICKS)):         # the cut: the head may turn, the feet may not
                 body.step(scene, 0, 0, float(rng.normal()) * .03, 0, frozen=True)
             scene = W.after_dark(rng, scene, body.x)
-            if scene.seated_view < 0 and W.blocked(scene, body.x, body.z):   # he now stands there: step aside
-                near = [(abs(dx) + abs(z - body.z), body.x + dx, z) for dx in np.arange(-2, 2.01, .1) for z in (body.z, 0.0, -.27, .27)]
-                body.x, body.z = next((float(x), float(z)) for _, x, z in sorted(near) if not W.blocked(scene, x, z))
+            if scene.seated_view < 0:
+                W.step_aside(scene, body, 2)
         drv, log = D.Driver(rng, body), {k: [] for k in ("state", "keys", "move", "doing")}
         for i in range(int(seconds * D.TICKS) + 1):
             if i:                                                        # row i is the state after tick i

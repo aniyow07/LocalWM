@@ -8,6 +8,8 @@ import copy
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
+
 LENGTH, HALF_W, HEIGHT = 18.0, 1.6, 2.6
 BAYS = 9
 BAY_X = [-8.0 + 2.0 * i for i in range(BAYS)]
@@ -201,11 +203,29 @@ def new_scene(rng, px, mix=None, man=None):
                                 int(rng.integers(3)), bool(rng.random() < 0.45)))
     free = [s for s in seats if s not in sc.taken()]
     for s in free[:int(rng.integers(0, 4))]:
-        sc.bags.append(Bag(SEATS[s].x, 0.47, SEATS[s].z, int(rng.integers(3)), int(rng.integers(3))))
+        sc.bags.append(left_bag(rng, SEATS[s]))
     if rng.random() < 0.15 and len(free) > 4:                # his bag, left on a seat without him
         s = free[4]
         sc.bags.append(Bag(SEATS[s].x, 0.47, SEATS[s].z, 3, his=True))
     return sc
+
+
+def left_bag(rng, place):
+    """A passenger's bag, left on the seat of this person, or on this seat."""
+    return Bag(place.x, 0.47, place.z, int(rng.integers(3)), int(rng.integers(3)))
+
+
+def bags_off_people(scene):
+    """The bags without those on a seat that somebody sits on now."""
+    taken = {(round(SEATS[t].x, 2), round(SEATS[t].z, 2)) for t in scene.taken()}
+    return [b for b in scene.bags if b.y != 0.47 or (round(b.x, 2), round(b.z, 2)) not in taken]
+
+
+def step_aside(scene, body, reach):
+    """If somebody now stands where the player is, the player stands at the nearest free place along the coach."""
+    if blocked(scene, body.x, body.z):
+        near = [(abs(dx) + abs(z - body.z), body.x + dx, z) for dx in np.arange(-reach, reach + .01, .1) for z in (body.z, 0.0, -.27, .27)]
+        body.x, body.z = next(((float(x), float(z)) for _, x, z in sorted(near) if not blocked(scene, x, z)), (body.x, body.z))
 
 
 def his_bag(p):
@@ -238,15 +258,13 @@ def after_dark(rng, scene, px):
         if r < 0.15:                                         # gone, and sometimes the bag stays
             sc.people.remove(p)
             if rng.random() < 0.5:
-                sc.bags.append(Bag(p.x, 0.47, p.z, int(rng.integers(3)), int(rng.integers(3))))
+                sc.bags.append(left_bag(rng, p))
         elif r < 0.25:                                       # moved to another seat
             free = [s.id for s in SEATS if s.id not in sc.taken()]
             if free:
                 s = SEATS[int(rng.choice(free))]
                 p.seat, p.x, p.z, p.yaw = s.id, s.x, s.z, s.yaw
-    taken = sc.taken()                                       # nobody sits on a bag that is on a seat
-    spots = {(round(SEATS[t].x, 2), round(SEATS[t].z, 2)) for t in taken}
-    sc.bags = [b for b in sc.bags if b.y != 0.47 or (round(b.x, 2), round(b.z, 2)) not in spots]
+    sc.bags = bags_off_people(sc)
     for i in (0, 1):
         if rng.random() < 0.15:
             sc.doors[i] = 1.0 - sc.doors[i]

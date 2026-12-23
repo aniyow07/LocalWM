@@ -39,11 +39,6 @@ def runs(c):
     return 1, 0, turn_to(c, b.x + s, 0)
 
 
-def door_of(c):
-    x = W.BAY_X[W.DOOR_BAYS[c.door]]
-    return x, c.body
-
-
 def plays(c):
     """Knows the rules: watches him, stands in the doorway, backs off when he is near, walks past him at the end."""
     m, b = c.scene.man(), c.body

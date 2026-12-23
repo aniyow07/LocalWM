@@ -103,7 +103,7 @@ class Round(Coach):
             if self.rng.random() < .15:
                 sc.people.remove(p)
                 if self.rng.random() < .5:
-                    sc.bags.append(W.Bag(p.x, .47, p.z, int(self.rng.integers(3)), int(self.rng.integers(3))))
+                    sc.bags.append(W.left_bag(self.rng, p))
 
     # ---- the lights
 
@@ -204,7 +204,7 @@ class Round(Coach):
                 for p in [p for p in sc.people if p.kind == "passenger"]:
                     sc.people.remove(p)
                     if not p.standing and self.rng.random() < .4:
-                        sc.bags.append(W.Bag(p.x, .47, p.z, int(self.rng.integers(3)), int(self.rng.integers(3))))
+                        sc.bags.append(W.left_bag(self.rng, p))
             else:
                 self._others(sc)
         elif self.kind == "stop":
@@ -217,8 +217,7 @@ class Round(Coach):
             sc.doors, self.stage = [0.0, 0.0], 2
         elif self.kind == "exit":
             self._last_stop(sc)
-        taken = {(round(W.SEATS[t].x, 2), round(W.SEATS[t].z, 2)) for t in sc.taken()}
-        sc.bags = [b for b in sc.bags if b.y != .47 or (round(b.x, 2), round(b.z, 2)) not in taken]
+        sc.bags = W.bags_off_people(sc)
         return sc
 
     def _last_stop(self, sc):

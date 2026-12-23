@@ -50,7 +50,7 @@ def main():
     net = P.Network(a.model, a.ae)
     eager, n = Dream(net.dream.net), a.seconds * P.FPS
     ds = []
-    for d in CL.folders(a.data, a.split):
+    for d in REC.folders(a.data, a.split):
         with open(os.path.join(d, "scene.json")) as f:
             s = json.load(f)
         if s["mix"] not in ("full", "facing", "uniform") and s["seated_view"] < 0:

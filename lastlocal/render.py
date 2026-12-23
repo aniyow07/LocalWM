@@ -1,6 +1,6 @@
 """Draws a `Scene` with OpenGL (ModernGL, off screen): the picture, and for each pixel what kind of thing it shows.
 
-Simple shapes and the smooth human shapes from `shapes.py` are placed many times. Each lamp casts soft shadows, drawn
+Simple shapes and the smooth human shapes from `people.npz` are placed many times. Each lamp casts soft shadows, drawn
 once per scene, since nothing but fans and handles moves while the lights are on. A second pass darkens corners and
 adds a glow around the lamps. The lamps stay at one dim blue level: fades, flicker and black are added to finished
 pictures by plain code, never learned by the model.

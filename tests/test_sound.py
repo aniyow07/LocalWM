@@ -4,7 +4,6 @@ import numpy as np
 
 from lastlocal import play as P
 from lastlocal import sound as S
-from lastlocal import world as W
 
 
 def test_loops_have_no_seam_and_nothing_clips():

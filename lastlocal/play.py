@@ -1,7 +1,7 @@
 """Play Last Local.
 
   python -m lastlocal.play                                          # the simulator draws: the 3D coach the footage was made in
-  python -m lastlocal.play --model runs/wm --ae runs/ae             # the network draws every picture
+  python -m lastlocal.play --model runs/wm3 --ae runs/ae_c          # the network draws every picture
   python -m lastlocal.play --free                                   # no rules: walk about for as long as you like
 
 WASD to walk, the mouse to look, R starts again, M turns the sound off and on, F1 shows numbers, Esc gives the mouse back and then
@@ -9,7 +9,7 @@ quits. With --free, F fails the lights now. The rules of the round are in game.p
 
 Plain code moves the player, decides what changes in the dark, draws the fades and makes the sounds. The network only draws lit pictures. After
 each failure of the lights it starts afresh from the first picture and eight reference views of the changed coach, which the
-simulator still draws; the network that is meant to draw them is not trained yet.
+simulator draws.
 """
 import argparse
 import copy
@@ -60,16 +60,9 @@ class Coach:
         self.scene = W.new_scene(self.rng, self.body.x, mix, True)
         self.fan, self.t = 0.0, float(self.rng.uniform(0, 500))
         self.fade, self.dark, self.eye = FADE, DARK, R.EYE
-        self.clear_player()
+        W.step_aside(self.scene, self.body, 3)
         self.lit, self.phase, self.cuts = self.rng.uniform(*LIT), 0.0, 0
         self.changed, self.new = True, True                             # a new coach to draw
-
-    def clear_player(self):
-        """If somebody now stands where the player is, the player stands a little aside."""
-        b = self.body
-        if W.blocked(self.scene, b.x, b.z):
-            near = [(abs(dx) + abs(z - b.z), b.x + dx, z) for dx in np.arange(-3, 3.01, .1) for z in (b.z, 0.0, -.27, .27)]
-            b.x, b.z = next(((float(x), float(z)) for _, x, z in sorted(near) if not W.blocked(self.scene, x, z)), (b.x, b.z))
 
     def fail(self):
         self.phase = max(self.phase, self.lit)
@@ -114,7 +107,7 @@ class Coach:
         mid = self.lit + self.fade + self.dark / 2
         if before < mid <= self.phase:                                  # the middle of the dark: now things change
             self.scene = self.change()
-            self.clear_player()
+            W.step_aside(self.scene, self.body, 3)
             self.body.vx = self.body.vz = 0.0
             self.changed, self.cuts = True, self.cuts + 1
         if self.phase >= self.lit + 2 * self.fade + self.dark:
@@ -227,6 +220,9 @@ def main():
     p.add_argument("--mute", action="store_true", help="no sound")
     p.add_argument("--test", type=float, default=0, help="play by itself for so many seconds and print the frame times")
     a = p.parse_args()
+    for path, name in ((a.model, "model.pt"), (a.ae, "ae.pt")):
+        if a.model and not os.path.isfile(os.path.join(path, name) if os.path.isdir(path) else path):
+            p.error(f"no trained network at '{path}' (see README.md). Without --model the 3D coach draws.")
     import pygame as pg
     artist = Network(a.model, a.ae, a.steps, not a.refs, a.tau) if a.model else Simulator()
     seed = a.seed or int(time.time())

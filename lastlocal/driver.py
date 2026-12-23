@@ -153,6 +153,6 @@ class Driver:
         return f, r, turn, look
 
 
-def start(rng, scene_rng=None):
+def start(rng):
     """A body somewhere it can stand."""
     return Body(float(rng.uniform(-8, 8)), 0.0, float(rng.choice([0.0, math.pi])) + float(rng.uniform(-.6, .6)))
