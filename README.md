@@ -2,7 +2,9 @@
 
 A horror game on a Mumbai local at midnight, except what you see isn't really there. A neural net makes up the frames while you play.
 
-<!-- demo video link goes here, with this under it: (scripted run, cut together from two rides) -->
+https://github.com/user-attachments/assets/c7944ac3-1b95-4d39-a911-df49780c903c
+
+(scripted run, cut together from two rides)
 
 There's a man in a wet white shirt on the train. He only moves when the lights go out. Get off before he gets to you.
 
