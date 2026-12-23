@@ -26,31 +26,97 @@ SIG_SCALE = (16.0, 30.0, 5.0, 30.0, 1.0, 1.0, 1.0, 1.0)     # brings each moveme
 
 ROOM = (9.0, 2.6, 1.6)          # half the coach's length, its height, half its width, in metres (world.py)
 WAVES = ((36.0, 12.0, 4.0, 1.5), (5.2, 2.0, 0.8), (6.4, 2.0, 0.8))      # metres, along, up and across the coach
+FOV = math.radians(75.0)        # across the picture (render.py)
 PLACE = 2 * sum(map(len, WAVES)) + 9
+
+
+def _camera(pose):
+    """-> where the camera is, then its forward, right and up, each as three tensors of the shape of pose[..., 0]"""
+    x, z, yaw, tilt, eye = pose.float().unbind(-1)
+    f, r = (yaw.cos() * tilt.cos(), tilt.sin(), yaw.sin() * tilt.cos()), (-yaw.sin(), torch.zeros_like(yaw), yaw.cos())
+    return (x, eye, z), f, r, (r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0])
 
 
 def place_map(pose):
     """Which spot of the empty coach each cell of a picture looks at, from the camera alone. pose [..., 5]: x, z, yaw, pitch,
     eye height. -> [..., PLACE, 9, 16]: waves of the point where the ray meets the coach's shell, how near it is, the ray,
     and where the camera stands. It says nothing about people, bags or doors."""
-    p = pose.float()
     w = 2 * math.pi
-    tx = math.tan(math.radians(75.0) / 2)
-    sx = ((torch.arange(GW, device=p.device) + .5) / GW * 2 - 1) * tx
-    sy = (1 - (torch.arange(GH, device=p.device) + .5) / GH * 2) * tx * GH / GW
+    tx = math.tan(FOV / 2)
+    sx = ((torch.arange(GW, device=pose.device) + .5) / GW * 2 - 1) * tx
+    sy = (1 - (torch.arange(GH, device=pose.device) + .5) / GH * 2) * tx * GH / GW
     sy, sx = torch.meshgrid(sy, sx, indexing="ij")
-    x, z, yaw, tilt, eye = (p[..., i, None, None] for i in range(5))
-    f, r = (yaw.cos() * tilt.cos(), tilt.sin(), yaw.sin() * tilt.cos()), (-yaw.sin(), torch.zeros_like(yaw), yaw.cos())
-    u = (r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0])
+    (x, eye, z), f, r, u = _camera(pose[..., None, None, :])
     d = torch.stack([f[i] + sx * r[i] + sy * u[i] for i in range(3)], -3)
     d = d / d.norm(dim=-3, keepdim=True)
     at = torch.stack([v.expand(d[..., 0, :, :].shape) for v in (x, eye, z)], -3)
-    hi, lo = (torch.tensor(v, device=p.device)[:, None, None] for v in (ROOM, (-ROOM[0], 0.0, -ROOM[2])))
+    hi, lo = (torch.tensor(v, device=pose.device)[:, None, None] for v in (ROOM, (-ROOM[0], 0.0, -ROOM[2])))
     far = (torch.where(d > 0, hi - at, lo - at) / torch.where(d > 0, d.clamp(min=1e-6), d.clamp(max=-1e-6))).amin(-3, keepdim=True).clamp(.05, 30)
     hit = at + far * d
     out = [fn(hit[..., i, :, :] * w / l) for i, ls in enumerate(WAVES) for l in ls for fn in (torch.sin, torch.cos)]
     cam = [torch.sin(at[..., 0, :, :] * w / 36), torch.cos(at[..., 0, :, :] * w / 36), torch.sin(at[..., 0, :, :] * w / 6), torch.cos(at[..., 0, :, :] * w / 6), at[..., 2, :, :] / ROOM[2]]
     return torch.cat((torch.stack(out + cam, -3), d, 1 / (1 + far)), -3)
+
+
+# A row of `things` (clips.things) is one person or bag: there or not, person or bag, x, z, yaw, lowest and highest point, half
+# the width, then what it looks like
+LOOKS = 22                      # man or his, standing, slumped, colour (3), trousers, skin, then which of ten bodies and four bags
+THING = 8 + LOOKS
+CROWD = 2 * (7 + LOOKS)
+
+
+def crowd_map(pose, things):
+    """Who and what stands where in a picture, from the game state alone, so it ignores what hides them. pose [..., 5],
+    things [..., n, THING] -> [..., CROWD, 9, 16]: for the nearest person of each cell, then for the nearest bag, how much of
+    the cell the outline covers, how near it is, which way it faces as the camera sees it, its looks, and
+    which part of it the cell shows: how far to its side, how high up it (0 feet, 1 top of the head) and how tall it appears."""
+    e, o = things.float()[..., None, :].unbind(-1), torch.linspace(0, 1, 24, device=pose.device)       # each [..., n, 1]
+    at, f, r, u = _camera(pose[..., None, None, :])
+    dx, dz = e[2] - at[0], e[3] - at[2]
+    far = torch.hypot(dx, dz).clamp(min=1e-3)
+    side = torch.tensor([-1.0, 1.0], device=pose.device)[:, None]
+    y = (e[5] + (e[6] - e[5]) * o)[..., None, :] - at[1][..., None]                                     # [..., n, 1, 24]
+    px, pz = ((d[..., None] + s[..., None] / far[..., None] * e[7][..., None] * side) for d, s in ((dx, -dz), (dz, dx)))
+    a, b, c = (px * v[0][..., None] + y * v[1][..., None] + pz * v[2][..., None] for v in (r, u, f))
+    ok, tx = c > .05, math.tan(FOV / 2)
+    c = c.clamp(min=.05)
+    h, v = (1 + a / c / tx) * GW / 2, (1 - b / c / tx * GW / GH) * GH / 2
+    ends = lambda q: (torch.where(ok, q, 1e6).flatten(-2).amin(-1)[..., None], torch.where(ok, q, -1e6).flatten(-2).amax(-1)[..., None])
+    gx, gy = torch.arange(GW, device=pose.device), torch.arange(GH, device=pose.device)
+    (h0, h1), (v0, v1) = ends(h), ends(v)
+    cut = lambda q, lo, hi: (torch.minimum(q + 1, hi) - torch.maximum(q, lo)).clamp(0, 1)
+    cover = cut(gy, v0, v1)[..., None] * cut(gx, h0, h1)[..., None, :] * e[0][..., None]                # [..., n, 9, 16]
+    turn = e[4] - pose[..., None, None, 2].float()
+    look = torch.stack((torch.ones_like(far), 1 / far.clamp(min=.5) * .5, turn.sin(), turn.cos()), -1)[..., 0, :]
+    look = torch.cat((look, things[..., 8:].float().expand(*look.shape[:-1], LOOKS)), -1)               # [..., n, 4 + LOOKS]
+    tall, wide = (v1 - v0).clamp(min=.01), (h1 - h0).clamp(min=.01)
+    full = lambda q: q.clamp(-2, 2).expand(cover.shape)
+    part = torch.stack((full(((gx + .5 - (h0 + h1) / 2) / wide * 2)[..., None, :]), full(((v1 - gy - .5) / tall)[..., None]), full((tall / GH)[..., None])), -4)
+    out = []
+    for kind in (0, 1):
+        co = cover * (e[1] == kind)[..., None]
+        i = torch.where(co > .05, 1 / far[..., None], co * .001).argmax(-3, keepdim=True)                     # the nearest one in each cell
+        co = co.gather(-3, i)
+        who = look.transpose(-1, -2)[..., None, None].expand(*look.shape[:-2], look.shape[-1], look.shape[-2], GH, GW)
+        who = torch.cat((who, part), -4)
+        out.append(who.gather(-3, i[..., None, :, :, :].expand(*who.shape[:-3], 1, GH, GW))[..., 0, :, :] * co)
+    return torch.cat(out, -3)
+
+
+def matters(crowd):
+    """How much each cell counts in the loss: people more than the coach, him more than them, and heads most. -> [..., 1, 9, 16]"""
+    cover, him, up = crowd[..., 0:1, :, :], crowd[..., 4:5, :, :], crowd[..., 5 + LOOKS:6 + LOOKS, :, :]
+    return 1 + cover + 2 * him + 3 * cover * (up > .72 * cover)
+
+
+def told_maps(maps, him, pose, things):
+    """All `maps` channels that come with pictures: him [..., 3, 9, 16], pose [..., 5], things [..., n, THING]"""
+    out = [him]
+    if maps > THREAT:
+        out.append(place_map(pose))
+    if maps > THREAT + PLACE:
+        out.append(crowd_map(pose, things))
+    return torch.cat(out, -3) if len(out) > 1 else him
 
 
 def to_net(pic):
@@ -110,7 +176,7 @@ class Block(nn.Module):
 
 class NextFrame(nn.Module):
     def __init__(self, d=384, depth=8, heads=6, c=C, maps=THREAT):
-        """maps: channels that come with each picture: the map of where he appears, and with PLACE more also `place_map`."""
+        """maps: channels that come with each picture: the map of where he appears, with PLACE more `place_map`, with CROWD more `crowd_map`."""
         super().__init__()
         self.d, self.depth, self.heads, self.c, self.maps = d, depth, heads, c, maps
         self.inp = nn.Linear(c + maps, d)

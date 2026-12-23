@@ -37,20 +37,19 @@ class Dream:
         self.reset(None, None)
 
     @torch.inference_mode()
-    def reset(self, ref_lat, ref_pose, seed=0):
-        """Forgets everything. ref_lat [n, 16, 9, 16], ref_pose [n, 5]: the reference views of the new coach."""
+    def reset(self, ref_lat, ref_pose, seed=0, things=None):
+        """Forgets everything. ref_lat [n, 16, 9, 16], ref_pose [n, 5]: the reference views of the new coach.
+        things [n, THING]: who is where in it."""
         self.n, self.slots = 0, [None] * M.RECALL                           # slots: which view each recalled slot holds
         self.bank, self.poses = [], []
         self.refs = [] if ref_lat is None else list(torch.as_tensor(ref_lat).float())
         self.ref_pose = np.zeros((0, 5), "f4") if ref_pose is None else np.asarray(ref_pose)
+        self.things = torch.zeros(1, M.THING) if things is None else torch.as_tensor(things).float()
         self.mask.zero_(); self.mask[0, -1] = True
         self.gen.manual_seed(seed)
 
     def _maps(self, threat, pose):
-        t = torch.as_tensor(threat)
-        if self.net.maps > M.THREAT:
-            t = torch.cat((t.float(), M.place_map(torch.as_tensor(np.asarray(pose, "f4")))))
-        return t.to(self.dev, self.dt)
+        return M.told_maps(self.net.maps, torch.as_tensor(threat).float(), torch.as_tensor(np.asarray(pose, "f4")), self.things).to(self.dev, self.dt)
 
     def _recall(self, pose, fresh):
         """Puts the views nearest to this pose into the recalled slots; at most `fresh` new ones a frame."""

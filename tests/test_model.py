@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -17,10 +19,18 @@ def net(seed=0, maps=M.THREAT):
     return n.eval()
 
 
+def crowd(B, g, n=5):
+    e = torch.rand(B, n, M.THING, generator=g)
+    e[..., 0], e[..., 1] = 1, (e[..., 1] > .6).float()
+    e[..., 2:5] = (e[..., 2:5] - .5) * torch.tensor([6., 2., 6.])
+    e[..., 5], e[..., 6] = 0, 1 + e[..., 6]
+    return e
+
+
 def window(B=2, seed=0):
     g, F = torch.Generator().manual_seed(seed), T.F
     r = lambda *s: torch.randn(s, generator=g)
-    return r(B, F, 16, 9, 16), r(B, F, 8) * .1, r(B, F, 3, 9, 16).abs(), r(B, 8, 16, 9, 16), torch.ones(B, 8, dtype=torch.bool), torch.zeros(B, dtype=torch.bool), r(B, F, 5) * .3, r(B, 8, 5) * .3
+    return r(B, F, 16, 9, 16), r(B, F, 8) * .1, r(B, F, 3, 9, 16).abs(), r(B, 8, 16, 9, 16), torch.ones(B, 8, dtype=torch.bool), torch.zeros(B, dtype=torch.bool), r(B, F, 5) * .3, r(B, 8, 5) * .3, crowd(B, g)
 
 
 def velocity(n, b, seed=1):
@@ -53,12 +63,12 @@ def test_empty_slots_are_ignored():
     assert not torch.allclose(velocity(n, a), velocity(n, b), atol=1e-3)
 
 
-@pytest.mark.parametrize("maps", [M.THREAT, M.THREAT + M.PLACE])
+@pytest.mark.parametrize("maps", [M.THREAT, M.THREAT + M.PLACE, M.THREAT + M.PLACE + M.CROWD])
 def test_playing_gives_what_training_taught(maps):
     """The cached, frame-by-frame network and the long training pass are the same function."""
     n = net(maps=maps)
     b = window(1)
-    lat, sig, threat, mem, _, _, pose, mem_pose = b
+    lat, sig, threat, mem, _, _, pose, mem_pose, things = b
     F, t = T.F, torch.full((1, T.F), .6)
     tr = T.Trainer(n, "cpu")
     keep, T.TAU = T.TAU, 0.0                                    # no noise on the recalled frames
@@ -66,7 +76,7 @@ def test_playing_gives_what_training_taught(maps):
         want, x, _ = tr.run(b, t, t * 0, torch.Generator().manual_seed(0))
     T.TAU = keep
     d = Dream(n)
-    d.reset(mem[0], mem_pose[0].numpy())
+    d.reset(mem[0], mem_pose[0].numpy(), things=things[0])
     for i in range(F):
         with torch.inference_mode():
             d._inputs(sig[0, i], threat[0, i], pose[0, i].numpy(), 8); d._turn()
@@ -88,6 +98,34 @@ def test_the_place_map_agrees_with_the_renderer():
         col, row = np.meshgrid(np.arange(16), np.arange(9))
         assert np.allclose((s[:, 0] + 1) * 8 - .5, col.ravel(), atol=.01) and np.allclose((1 - s[:, 1]) * 4.5 - .5, row.ravel(), atol=.01)
         assert np.allclose(np.maximum.reduce([abs(hit[:, 0]) / 9, abs(hit[:, 2]) / 1.6, abs(hit[:, 1] / 1.3 - 1)]), 1, atol=1e-3)
+
+
+def test_the_crowd_map_finds_people_where_the_renderer_does():
+    from lastlocal import render as R
+    from lastlocal import world as W
+    man, girl = W.Person("man", -1, 2.0, 0.1, 1.0, "white"), W.Person("passenger", 3, -1.0, -1.2, 0.5, "blue", long_hair=True)
+    for pose in ([0.0, 0, .1, 0, 1.55], [1.5, .1, .5, -.2, 1.55], [5, 0, 3.0, .1, 1.55], [5, 0, 0, 0, 1.55]):
+        alone = W.Scene(people=[man], bags=[])
+        m = M.crowd_map(torch.tensor(pose), torch.from_numpy(CL.things(alone))).numpy()
+        want = R.threat_map(alone, *pose)
+        assert m.shape == (M.CROWD, 9, 16) and np.allclose(m[0], want[0], atol=2e-3), pose
+        assert np.allclose(m[4], m[0]) and np.allclose(m[5], want[2], atol=2e-3) and (m[M.CROWD // 2:] == 0).all()
+    # the part of him a cell shows: his feet are 0, the top of his head 1, and the loss looks at his head most
+    m = M.crowd_map(torch.tensor([-1.5, 0.1, -.048, 0, 1.55]), torch.from_numpy(CL.things(alone)))
+    whole = m[0, :, 8] > .99
+    up = m[5 + M.LOOKS, :, 8][whole]
+    assert len(up) > 2 and (up.diff() < 0).all() and 0 <= up.min() < .3 and .6 < up.max() <= 1
+    w = M.matters(m)[0]
+    assert w.min() == 1 and w.max() > 6 and w[:, 8].argmax() == whole.nonzero()[0, 0]
+    # the nearer of two people wins a cell, whatever their order; empty rows change nothing; many poses at once are the same
+    pose = torch.tensor([[3.5, 0.1, math.pi, 0, 1.55], [0, 0, -2.2, 0, 1.55]])
+    both = W.Scene(people=[girl, man], bags=[W.Bag(-1.0, 0.0, .2, 3, 0, True)])
+    e = torch.from_numpy(CL.things(both, 9))
+    a, b = M.crowd_map(pose, e[None]), torch.stack([M.crowd_map(p, e[[2, 1, 0]]) for p in pose])
+    assert torch.allclose(a, b, atol=1e-5)
+    mid = M.crowd_map(pose[0], e)[:, 4, 8]
+    assert mid[4] > .5 and mid[12] == 1 and mid[19] == 0                          # he is in front of her
+    assert a[1, 12 + 7].max() > .1 and a[:, M.CROWD // 2].max() > .1           # she is seen when turned to, and his bag is
 
 
 def test_a_long_dream_keeps_the_right_frames():

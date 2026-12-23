@@ -16,6 +16,7 @@ import time
 
 import numpy as np
 
+from . import clips as CL
 from . import driver as D
 from . import render as R
 from . import world as W
@@ -127,7 +128,7 @@ class Network:
             pics = [self.rend.draw(x, z, y, 0.0, c.fan, c.t, R.EYE)[0] for x, z, y in REF]
             first = self.rend.draw(b.x, b.z, b.yaw, b.pitch, c.fan, c.t, R.EYE)[0]
             lat = self.ae.encode(np.stack(pics + [first]))
-            self.dream.reset(lat[:-1], np.array([(x, z, y, 0.0, R.EYE) for x, z, y in REF], "f4"), seed=c.cuts)
+            self.dream.reset(lat[:-1], np.array([(x, z, y, 0.0, R.EYE) for x, z, y in REF], "f4"), seed=c.cuts, things=CL.things(c.scene))
             self.dream.show(lat[-1], sig, threat, c.pose())
             return first
         self.dream.draw(sig, threat, c.pose(), fresh=1)

@@ -24,6 +24,7 @@ from . import autoencoder as AE
 from . import clips as CL
 from . import model as M
 from . import record as REC
+from . import render as R
 from .dream import Dream
 
 TAU, TAU_P = 0.3, 0.8               # noise on context: up to TAU, on this share of the frames
@@ -59,21 +60,20 @@ class Trainer:
 
     def run(self, b, t, tau, g, ctx=None):
         """One pass over a batch from clips.Latents. -> velocity and noisy targets, noise"""
-        lat, sig, threat, mem, ok, _, pose, mem_pose = b
-        R = M.RECALL
+        lat, sig, threat, mem, ok, _, pose, mem_pose, things = b
+        n = M.RECALL
         rnd = lambda x: torch.randn(x.shape, device=self.dev, generator=g)
         ex = lambda x: x[:, :, None, None, None]
         eps, mt = rnd(lat), TAU * torch.rand(mem.shape[:2], device=self.dev, generator=g) ** 1.5
         noisy = (1 - ex(t)) * lat + ex(t) * eps
         z = torch.cat(((1 - ex(mt)) * mem + ex(mt) * rnd(mem), (1 - ex(tau)) * (lat if ctx is None else ctx) + ex(tau) * rnd(lat), noisy), 1)
-        zs, zt = sig.new_zeros(len(sig), R, sig.shape[2]), threat.new_zeros(len(sig), R, *threat.shape[2:])
-        if self.net.maps > M.THREAT:                                    # told where every picture was seen from
-            threat, zt = torch.cat((threat, M.place_map(pose)), 2), torch.cat((zt, M.place_map(mem_pose)), 2)
+        zs, zt = sig.new_zeros(len(sig), n, sig.shape[2]), threat.new_zeros(len(sig), n, *threat.shape[2:])
+        threat, zt = (M.told_maps(self.net.maps, h, p, things[:, None]) for h, p in ((threat, pose), (zt, mem_pose)))
         see = self.see.repeat(len(lat), 1, 1)
-        see[:, R:, :R] = ok[:, None]
+        see[:, n:, :n] = ok[:, None]
         with torch.autocast(self.dev, torch.bfloat16, enabled=self.dev == "cuda"):
             v = self.fwd(z, torch.cat((mt, tau, t), 1), torch.cat((zs, sig, sig), 1), torch.cat((zt, threat, threat), 1), self.stream, self.pos, see)
-        return v[:, R + F:].float(), noisy, eps
+        return v[:, n + F:].float(), noisy, eps
 
     def loss(self, b, g, hat=False):
         lat, first = b[0], b[5]
@@ -87,6 +87,8 @@ class Trainer:
                 ctx = torch.where(own[:, :, None, None, None], noisy - t0[:, :, None, None, None] * v, lat)
         v, _, eps = self.run(b, t, tau, g, ctx)
         w = 1 + b[2][:, :, :1]                                          # cells he covers count up to twice
+        if self.net.maps > M.THREAT + M.PLACE:
+            w = M.matters(M.crowd_map(b[6], b[8][:, None]))
         w = w * (1 + (first[:, None] & (torch.arange(F, device=self.dev) < 8)))[:, :, None, None, None]     # and so do frames after a reset
         return ((v - (eps - lat)) ** 2 * w).sum() / (w.sum() * lat.shape[2])
 
@@ -102,7 +104,7 @@ def dream(net, ae, lat, c, start, n, steps=8, recall=M.RECALL, given=8):
     """Shows `given` recorded frames of clip c, then lets the model draw n more from the movements alone.
     -> its pictures, the recorded ones as the autoencoder gives them back"""
     d = Dream(net, steps, recall=recall)
-    d.reset(lat.vlat[c, :CL.REFS], lat.vpose[c, :CL.REFS], seed=c)
+    d.reset(lat.vlat[c, :CL.REFS], lat.vpose[c, :CL.REFS], seed=c, things=None if lat.things is None else lat.things[c])
     z = []
     for i in range(start, start + given + n):
         a = lat.sig[c, i], lat.threat[c, i], lat.pose[c, i]
@@ -127,7 +129,7 @@ def response(net, lat, dev, batches=8):
     """How much the drawn picture depends on each thing the model is told: the change when that thing is replaced by another
     window's, as a share of the picture's size. Near 0 means the model ignores it."""
     tr, out = Trainer(net.float(), dev), {}
-    parts = {"forward, sideways": (1, slice(0, 2)), "turn": (1, slice(2, 3)), "tilt": (1, slice(3, 4)), "fan": (1, slice(4, 6)), "doors": (1, slice(6, 8)), "him": (2, slice(None)), "place": (6, slice(None))}
+    parts = {"forward, sideways": (1, slice(0, 2)), "turn": (1, slice(2, 3)), "tilt": (1, slice(3, 4)), "fan": (1, slice(4, 6)), "doors": (1, slice(6, 8)), "him": (2, slice(None)), "place": (6, slice(None)), "people": (8, slice(None))}
     for i in range(batches):
         b = [torch.from_numpy(np.asarray(x)).to(dev) for x in lat.batch(4, np.random.default_rng([3, i]), no_memory=0)]
         t = torch.full(b[0].shape[:2], .8, device=dev)
@@ -135,11 +137,25 @@ def response(net, lat, dev, batches=8):
         with torch.no_grad():
             base = x0(b)
             for k, (j, s) in parts.items():
-                if j == 6 and net.maps == M.THREAT:
+                if j == 6 and net.maps == M.THREAT or j == 8 and net.maps <= M.THREAT + M.PLACE:
                     continue
                 c = list(b); c[j] = b[j].clone(); c[j][:, :, s] = b[j].roll(1, 0)[:, :, s]
                 out.setdefault(k, []).append(((x0(c) - base)[:, 8:].std() / base[:, 8:].std()).item())
     return {k: round(float(np.mean(v)), 3) for k, v in out.items()}
+
+
+def his_head(lat, c, i):
+    """Where his head is in frame i of clip c: (row, column) of a 32-pixel square around it, or None if out of view or far away.
+    Benches and people in front of him are ignored."""
+    e, (x, z, yaw, tilt, eye) = lat.things[c], lat.pose[c, i]
+    e = e[(e[:, 0] == 1) & (e[:, 1] == 0) & (e[:, 8] == 1)]
+    if not len(e) or np.hypot(e[0, 2] - x, e[0, 3] - z) > 3.5:
+        return None
+    p = (R.projection() @ R.view_matrix(x, eye, z, yaw, tilt)) @ np.array([e[0, 2], e[0, 6] - .13, e[0, 3], 1])
+    if p[3] < .3:
+        return None
+    y, x = (1 - p[1] / p[3]) * 72, (1 + p[0] / p[3]) * 128
+    return (int(y) - 16, int(x) - 16) if 16 <= y <= 128 and 16 <= x <= 240 else None
 
 
 def dreams(a, net, ae, lat, dev):
@@ -147,16 +163,38 @@ def dreams(a, net, ae, lat, dev):
     rng, out, vids = np.random.default_rng(5), [], []
     given = 8
     n = min(int(a.seconds * 15), lat.T - given)
-    for i in range(a.dream):
-        c = i * lat.n // a.dream
-        s = int(rng.integers(lat.T - given - n + 1))
+    picks, face = [(i * lat.n // a.dream, int(rng.integers(lat.T - given - n + 1))) for i in range(a.dream)], []
+    crowd = []
+    if a.near:                                                          # where his head is in view most, one for each clip
+        see = np.array([[his_head(lat, c, i) is not None for i in range(lat.T)] for c in range(lat.n)]).cumsum(1)
+        see = see[:, given + n - 1:] - see[:, given - 1:lat.T - n]
+        picks = [(int(c), int(see[c].argmax())) for c in np.argsort(-see.max(1), kind="stable")[:a.dream]]
+    for c, s in picks:
         got, real = dream(net, ae, lat, c, s, n, a.denoise, a.recall, given)
         out.append([AE.db(got[j:j + 15], real[j:j + 15]) for j in range(0, n, 15)])
         still = np.repeat(real[:1], len(real), 0)
         vids.append((got, real))
+        if lat.things is not None:                                      # only where people are, hidden or not
+            i = slice(s + given, s + given + n)
+            m = M.crowd_map(torch.from_numpy(lat.pose[c, i]), torch.from_numpy(lat.things[c])[None])[:, 0].numpy() > .5
+            m = m.repeat(16, 1).repeat(16, 2)
+            crowd.append([AE.db(got[j:j + 15], real[j:j + 15], m[j:j + 15]) for j in range(0, n, 15)])
+        for j in range(n if lat.things is not None else 0):
+            at = his_head(lat, c, s + given + j)
+            if at:
+                y, x = at
+                face.append((j // 15, got[j, y:y + 32, x:x + 32], real[j, y:y + 32, x:x + 32]))
         print(json.dumps({"clip": str(lat.name[c]), "from": s, "dB, all": round(AE.db(got, real), 2), "dB, each second": [round(x, 1) for x in out[-1]],
                           "a still picture": round(AE.db(still, real), 2)}), flush=True)
-    tag = f"{a.split}-{a.denoise}-{a.recall}"
+    tag = f"{a.split}-{a.denoise}-{a.recall}" + ("-near" if a.near else "")
+    if crowd:
+        print(json.dumps({"where people are, mean dB, each second": [round(float(x), 2) for x in np.nanmean(crowd, 0)]}))
+    if face:
+        g, r = (np.stack([f[k] for f in face]) for k in (1, 2))
+        spots, crisp = [(i, 0, 0) for i in range(len(g))], lambda x: np.abs(np.diff(np.sqrt(x / 255.0).mean(-1), axis=-1)).mean()
+        by = [[AE.db(f[1], f[2]) for f in face if f[0] == k] for k in range(n // 15)]
+        print(json.dumps({"his head": len(face), "dB": round(AE.db(g, r), 2), "detail in the right place": round(AE.sharpness(g, r, spots, 32), 3),
+                          "contrast against the recording": round(float(crisp(g) / crisp(r)), 3), "dB, each second": [round(float(np.mean(v)), 1) if v else None for v in by]}))
     video(os.path.join(a.out, f"dream-{tag}.mp4"), [np.concatenate([v[k] for v in vids]) for k in (0, 1)])      # left: the model. right: the recording
     print(json.dumps({"dreams": len(out), "seconds": n / 15, "mean dB, each second": [round(float(x), 2) for x in np.mean(out, 0)]}))
 
@@ -166,12 +204,17 @@ def train(a, dev):
     os.makedirs(a.out, exist_ok=True)
     lat = CL.Latents(os.path.join(a.data, "train.npz"), a.skip, F, a.only, a.first, a.length)
     val = lat if a.only else CL.Latents(os.path.join(a.data, "val.npz"), a.skip)
-    net = M.NextFrame(a.d, a.depth, a.heads, lat.lat.shape[2], M.THREAT + (M.PLACE if a.place else 0)).to(dev)
+    net = M.NextFrame(a.d, a.depth, a.heads, lat.lat.shape[2], M.THREAT + (M.PLACE if a.place or a.people else 0) + (M.CROWD if a.people else 0)).to(dev)
+    if a.people and (lat.things is None or val.things is None):
+        raise SystemExit("--people needs `python -m lastlocal.clips` first")
     if a.init:
         sd = torch.load(a.init, map_location=dev, weights_only=True)["ema"]
         w, new = sd["inp.weight"], torch.zeros_like(net.inp.weight)
         new[:, :w.shape[1]] = w                                         # what it is newly told starts out changing nothing
         net.load_state_dict({**sd, "inp.weight": new})
+    if a.people:
+        lat.seek_him()
+        print(f"{len(lat.near)} windows with him close", flush=True)
     ema, step = copy.deepcopy(net).requires_grad_(False).eval(), 0
     ps, es = list(net.parameters()), list(ema.parameters())
     opt = torch.optim.AdamW(ps, lr=a.lr, betas=(.9, .99), weight_decay=0.0, fused=dev == "cuda")
@@ -198,7 +241,7 @@ def train(a, dev):
         lr = a.lr * min(1, (step + 1) / a.warmup) * (.1 + .9 * .5 * (1 + math.cos(math.pi * step / a.steps)))
         for q in opt.param_groups:
             q["lr"] = lr
-        hat = coin.random() < HAT_P * min(1, max(0, step / a.steps - .1) / .05)       # not in the first tenth
+        hat = coin.random() < HAT_P * (1 if a.init else min(1, max(0, step / a.steps - .1) / .05))      # a new model: not in the first tenth
         loss = tr.loss(put(feed.get()), g, hat)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(ps, 1.0)
@@ -238,6 +281,7 @@ def main():
     p.add_argument("--depth", type=int, default=8)
     p.add_argument("--heads", type=int, default=6)
     p.add_argument("--place", action="store_true", help="tell the model where each picture is seen from")
+    p.add_argument("--people", action="store_true", help="also tell it where people and bags are and what they look like")
     p.add_argument("--init", default="", help="a trained model to go on from")
     p.add_argument("--skip", default="full,facing,uniform", help="kinds of coach the three-minute game does not need")
     p.add_argument("--only", default="", help="learn a single clip")
@@ -249,6 +293,7 @@ def main():
     p.add_argument("--save_s", type=float, default=600)
     p.add_argument("--compile", action="store_true")
     p.add_argument("--dream", type=int, default=0, help="do not train; let the model dream this many times")
+    p.add_argument("--near", action="store_true", help="dream where he is close and in view, instead of anywhere")
     p.add_argument("--split", default="val")
     p.add_argument("--seconds", type=float, default=10)
     p.add_argument("--denoise", type=int, default=8, help="passes a frame")

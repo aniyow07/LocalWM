@@ -1,19 +1,25 @@
 """Reading the recorded dataset for training.
 
+  python -m lastlocal.clips --data data_v2 --ae runs/ae_c           # packs who is where in every clip, for train.py --people
+
 Pictures   random single pictures, for the autoencoder
 Latents    whole clips as latents, packed by `python -m lastlocal.autoencoder encode`, and windows drawn from them
 choose     which earlier frames are recalled for a view: the same rule in training and in play (after noclip's memory.py)
 """
+import argparse
 import json
 import math
 import os
 import queue
 import threading
+from dataclasses import asdict
 
 import numpy as np
 
 from . import model as M
 from . import record as REC
+from . import render as R
+from . import world as W
 
 POS_S, YAW_S, PITCH_S = 1.5, 0.6, 0.5       # metres and radians that count as one unit of distance between two views
 FAR, GAP = 2.5, 5                           # views further apart than FAR are of no use; recalled frames are GAP frames apart
@@ -42,6 +48,23 @@ def choose(poses, refs, p, n=M.RECALL, gap=GAP):
         if all(abs(int(j) - c) >= gap for c in out):
             out.append(int(j))
     return out, [int(j) for j in np.argsort(score(refs, p), kind="stable")[:n - len(out)]]
+
+
+def things(scene, n=0):
+    """A Scene, or its dict from scene.json, as the rows model.crowd_map reads; n: pad to this many."""
+    s = scene if isinstance(scene, dict) else asdict(scene)
+    out, kinds = [], ("man", "m0", "m1", "m2", "m3", "m4", "f0", "f1", "f2", "f3", 0, 1, 2, 3)
+    looks = lambda a, b, c, colour, d, e, which: [a, b, c, *(math.sqrt(v) for v in colour), d, e, *(float(k == which) for k in kinds)]
+    for p in s["people"]:
+        up = p["seat"] < 0
+        out.append([1, 0, p["x"], p["z"], p["yaw"], .05, 1.72 if up else 1.36, .24] +
+                   looks(p["kind"] == "man", up, p["slumped"], W.SHIRTS[p["shirt"]], p["trousers"] / 2, p["skin"] / 3, R.body_of(W.Person(**p))))
+    for b in s["bags"]:
+        out.append([1, 1, b["x"], b["z"], 0, b["y"], b["y"] + .35, .18] +
+                   looks(b["his"], 0, 0, W.BAG_COLOURS[b["colour"]] if b["shape"] < 3 else (.7, .7, .7), 0, 0, b["shape"]))
+    if n and len(out) > n:
+        raise ValueError(f"{len(out)} people and bags, more than {n}")
+    return np.array(out + [[0] * M.THING] * (max(n, 1) - len(out)), "f4").reshape(-1, M.THING)
 
 
 class Pictures:
@@ -100,9 +123,20 @@ class Latents:
         for k in ("lat", "sig", "threat", "pose"):
             setattr(self, k, a[k][keep][:, first:first + length if length else None])
         self.vlat, self.vpose = a["view_lat"][keep], a["view_pose"][keep]
+        p, self.things = path[:-4] + "-things.npz", None
+        if os.path.exists(p):
+            with np.load(p) as z:
+                at = {str(n): i for i, n in enumerate(z["name"])}
+                self.things = z["things"][[at[str(n)] for n in self.name]]
         self.F, self.n, self.T = frames, len(keep), self.lat.shape[1]
+        self.near = np.zeros((0, 2), int)
         if self.T < frames:
             raise SystemExit(f"clips of {self.T} frames are shorter than a window")
+
+    def seek_him(self, cells=4):
+        """From now on some windows are chosen because he is in them, close enough to cover this many cells on average."""
+        n = np.cumsum(np.pad(self.threat[:, :, 0].astype("f4").sum((2, 3)), ((0, 0), (1, 0))), 1)
+        self.near = np.argwhere(n[:, self.F:] - n[:, :-self.F] > cells * self.F)
 
     def looks_back(self, c, s, rng):
         """A frame of the window at s that has turned to a view the window's earlier frames do not show and an older one does."""
@@ -119,26 +153,29 @@ class Latents:
 
     def window(self, rng, start=.25, look=.35, no_memory=.1):
         """start: share of windows at the start of a clip, as after a reset. look: share searched for one that looks back."""
-        F, R, c, last = self.F, M.RECALL, int(rng.integers(self.n)), self.T - self.F
+        F, K, c, last = self.F, M.RECALL, int(rng.integers(self.n)), self.T - self.F
         s, ref = 0 if rng.random() < start else int(rng.integers(last + 1)), None
-        if s and rng.random() < look:
+        if len(self.near) and rng.random() < .3:
+            c, s = map(int, self.near[rng.integers(len(self.near))])
+        elif s and rng.random() < look:
             for _ in range(5):
                 ref = self.looks_back(c, s, rng)
                 if ref is not None:
                     break
                 s = int(rng.integers(last + 1))
-        mem, ok = np.zeros((R,) + self.lat.shape[2:], np.float32), np.zeros(R, bool)
-        seen_from = np.zeros((R, 5), np.float32)
+        mem, ok = np.zeros((K,) + self.lat.shape[2:], np.float32), np.zeros(K, bool)
+        seen_from = np.zeros((K, 5), np.float32)
         if rng.random() >= no_memory:
             p = self.pose[c, s + int(rng.integers(F)) if ref is None else ref]
             fr, vi = choose(self.pose[c, :s], self.vpose[c, :REFS], p)
             got = [self.lat[c, j] for j in fr] + [self.vlat[c, j] for j in vi]
             views = [self.pose[c, j] for j in fr] + [self.vpose[c, j] for j in vi]
             if rng.random() < .3:                               # sometimes only a few, so that any number works
-                got = got[:int(rng.integers(1, R + 1))]
+                got = got[:int(rng.integers(1, K + 1))]
             mem[:len(got)], ok[:len(got)], seen_from[:len(got)] = got, True, views[:len(got)]
         i = slice(s, s + F)
-        return self.lat[c, i].astype("f4"), self.sig[c, i], self.threat[c, i].astype("f4"), mem, ok, np.bool_(s == 0), self.pose[c, i], seen_from
+        return self.lat[c, i].astype("f4"), self.sig[c, i], self.threat[c, i].astype("f4"), mem, ok, np.bool_(s == 0), self.pose[c, i], seen_from, \
+            np.zeros((1, M.THING), "f4") if self.things is None else self.things[c]
 
     def batch(self, n, rng, **kw):
         return tuple(np.stack(x) for x in zip(*[self.window(rng, **kw) for _ in range(n)]))
@@ -164,3 +201,26 @@ class Feeder:
         if isinstance(x, Exception):
             raise x
         return x
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data", required=True, help="the recorded dataset")
+    p.add_argument("--ae", required=True, help="the folder with the packed latents")
+    p.add_argument("--splits", default="train,val,test")
+    a = p.parse_args()
+    for split in a.splits.split(","):
+        ds = folders(a.data, split)
+        rows = []
+        for d in ds:
+            with open(os.path.join(d, "scene.json")) as f:
+                rows.append(things(json.load(f)))
+        n = max(map(len, rows), default=1)
+        out = os.path.join(a.ae, f"{split}-things.npz")
+        np.savez(out + ".tmp.npz", name=[os.path.basename(d) for d in ds], things=np.stack([np.r_[r, np.zeros((n - len(r), M.THING), "f4")] for r in rows]))
+        os.replace(out + ".tmp.npz", out)
+        print(f"{split}: {len(ds)} clips, at most {n} people and bags")
+
+
+if __name__ == "__main__":
+    main()
