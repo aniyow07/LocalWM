@@ -1,11 +1,19 @@
 .venv/
 __pycache__/
 .pytest_cache/
+.ruff_cache/
+
+# what recording, training and the tools make
 data/
-review/
-*.log
-bench*.json
-incoming/
 data_*/
+review/
 review_*/
 runs/
+incoming/
+*.log
+bench*.json
+
+# made the people in Blender; not part of the repository
+tools/glb.py
+tools/make_man.py
+tools/make_people.py

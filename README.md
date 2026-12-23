@@ -1,77 +1,64 @@
-# Last Local
+# LocalWM
 
-A first-person horror game in one Mumbai local train coach at midnight. A neural network draws it, picture by picture, from
-its own past pictures, your movement and the state of the game. There is also a plain 3D version, which made the footage that
-the network learned from.
+A horror game on a Mumbai local at midnight, except what you see isn't really there. A neural net makes up the frames while you play.
+
+<!-- demo video link goes here, with this under it: (scripted run, cut together from two rides) -->
+
+There's a man in a wet white shirt on the train. He only moves when the lights go out. Get off before he gets to you.
+
+I just wanted to train a world model, and this is where it ended up. It's 27M parameters and runs at 15 FPS on my laptop (RTX 5050).
+
+## How it works
+
+I made a rough 3D version of the coach and recorded about 6 hours of walking around in it. Then I trained a small diffusion model on that to guess the next frame from the last 23 and whatever you're pressing.
+
+The model only draws. The rules, the blackouts and the man are normal code, and the model gets told where everything is.
+
+If it runs too long it starts to lose the plot, so every blackout is secretly a reset. While it's dark, the 3D version slips in one clean frame and the model carries on from there.
+
+Faces are still smeary and sometimes a passenger just disappears. Kind of works for a horror game.
 
 ## Play
 
-You need Python 3.12 and a graphics card with OpenGL 3.3. On Windows, from this folder:
+Windows, Python 3.12:
 
-    python -m venv .venv
-    .venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
-    .venv\Scripts\python -m pip install -r requirements.txt
+```
+git clone https://github.com/aniyow07/LocalWM
+cd LocalWM
+python -m venv .venv
+.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+.venv\Scripts\python -m pip install -r requirements.txt
+```
 
-Then double-click `play.bat`, or run `python -m lastlocal.play`, for the 3D version.
+Run `play.bat` for the 3D version. `play-ai.bat` is the real thing, but it needs an NVIDIA card and the trained models, and those are too big for GitHub. You can train your own below.
 
-`play-ai.bat` starts the version that the network draws. It needs an NVIDIA card and two trained files that are too large for
-this repository: `runs/wm3/model.pt` and `runs/ae_c/ae.pt`. Train them as described below. On a laptop with an RTX 5050
-a picture takes about 40 ms, enough for the game's 15 pictures a second.
+WASD and mouse. R restarts, M mutes, Esc lets go of the mouse.
 
-WASD to walk, the mouse to look, R starts again, M turns the sound off and on, F1 shows numbers, Esc gives the mouse back and
-then quits. `python -m lastlocal.play --free` has no rules: walk about for as long as you like.
+Tip: he can't move if you were looking at him right before the lights went out. That only works twice in a row.
 
-## The round
+<details>
+<summary>Train your own</summary>
 
-It lasts three minutes. He moves only when the lights fail. If you were looking at him just before, he stays where he is, but
-only twice in a row; otherwise he comes nearer, and if he was already beside you, he takes you. The fans slow and the light
-sinks before every failure that counts. When the display names a doorway, stand in it and he goes back. At the last stop the
-open doors are behind him. The rules and all their numbers are in `lastlocal/game.py`.
+Needs an NVIDIA card, `ffmpeg`, and `pip install lpips torchvision`. Use the Python in `.venv`. My long runs cost about $15 on a rented L4.
 
-## What the network does, and what it does not
+```
+# record the footage
+python -m lastlocal.record --out data_v2 --split train --rides 334 --jobs 4
+python -m lastlocal.record --out data_v2 --split val --rides 20 --jobs 4
+python -m lastlocal.record --out data_v2 --split test --rides 20 --jobs 4
 
-- Plain code decides the rules, the movement, who is where, the fades to black, the words and the sounds.
-- The network is told the game state: where the camera is, where people, bags and lamps are, and what they look like.
-- After every failure of the lights the 3D version draws the first picture, and eight reference views if the coach changed.
-  The network draws every other picture.
-- It makes mistakes: smearing, faces that wobble, and now and then a person drawn badly.
+# autoencoder
+python -m lastlocal.autoencoder train --data data_v2 --out runs/ae_c --channels 32 --short --edges 1 --heads .5 --noise .05 --steps 16000
+python -m lastlocal.autoencoder encode --data data_v2 --out runs/ae_c
+python -m lastlocal.clips --data data_v2 --ae runs/ae_c
 
-## Train it
+# world model
+python -m lastlocal.train --data runs/ae_c --out runs/wm --steps 40000 --compile
+python -m lastlocal.train --data runs/ae_c --out runs/wm3 --init runs/wm/model.pt --people --light --drift 0.3 --fade 0.4 --steps 13500 --compile
+```
 
-Needs `ffmpeg` on the path, an NVIDIA card and `pip install lpips torchvision`. The long runs took hours on a rented card.
+I did a few shorter runs in between those last two, so yours won't come out exactly the same. More about the footage in [DATASET.md](DATASET.md).
 
-    python -m lastlocal.record --out data_v2 --split train --rides 334 --jobs 4        # the footage; also val and test, see DATASET.md
-    python -m lastlocal.review --data data_v2                                          # videos, sheets and a report
-    python -m lastlocal.autoencoder train --data data_v2 --out runs/ae_c --channels 32 --short --edges 1 --heads .5 --noise .05 --steps 16000
-    python -m lastlocal.autoencoder encode --data data_v2 --out runs/ae_c              # every clip as small codes
-    python -m lastlocal.clips --data data_v2 --ae runs/ae_c                            # who is where in every clip
-    python -m lastlocal.train --data runs/ae_c --out runs/wm --steps 40000 --compile   # draws the next picture
-    python -m lastlocal.train --data runs/ae_c --out runs/wm3 --init runs/wm/model.pt --people --light --drift 0.3 --fade 0.4 --steps 13500 --compile
-    python -m lastlocal.train --data runs/ae_c --out runs/wm3 --dream 12               # let it draw 10 seconds on its own
+</details>
 
-The model that I play went from the first `train` line to the second through a few shorter runs that added one option at a time.
-
-## Tools
-
-| File | What it does |
-| --- | --- |
-| `tools/night.sh` | a long training run on a rented Linux machine that ends by itself |
-| `tools/playtest.py` | scripted players; compares the network with the 3D version |
-| `tools/replay.py` | feeds recorded clips through the play window's code |
-| `tools/forget.py` | looks away and back, and measures what the network forgot |
-| `tools/film.py` | films a whole round with its sound; a script plays, not a person |
-| `tools/make_people.py`, `make_man.py`, `glb.py` | make `lastlocal/people.npz` |
-
-`python -m pytest -q tests` runs the tests. They need `ffmpeg` too.
-
-To make the people again you need Blender and MakeHuman's free models. The man has his own script; run it from an empty folder
-beside or above `makehuman`, then add him to the others:
-
-    blender --background --python tools/make_people.py -- <makehuman>/makehuman/data lastlocal/people.npz
-    blender --background --factory-startup --python <this folder>/tools/make_man.py
-    python tools/glb.py <that empty folder> lastlocal/people.npz
-
-## Credits
-
-The network follows the design of [noclip](https://github.com/Yelar/noclip) (Apache License 2.0). The people come from
-[MakeHuman](https://github.com/makehumancommunity/makehuman)'s CC0 models. All sounds are made in code. Details are in `NOTICE`.
+Built on ideas and some code from [noclip](https://github.com/Yelar/noclip) (Apache 2.0, see [NOTICE](NOTICE)). The people are [MakeHuman](https://github.com/makehumancommunity/makehuman) bodies.
